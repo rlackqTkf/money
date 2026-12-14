@@ -1651,12 +1651,27 @@ function catSelect(id, act, list, cur, ph) {
     list.map(function (c) { return '<option value="' + esc(c.name) + '"' + (cur === c.name ? ' selected' : '') + '>' + esc((c.icon ? c.icon + ' ' : '') + c.name) + '</option>'; }).join('') + '</select></label>';
 }
 function catList(kind) { return categories(kind).map(function (c) { return { name: c['이름'], icon: c['이모지'] }; }); }
-/** 정산 후보: 받은 날 전 60일 안의 지출(일시불), 가까운 날짜부터 */
+/** 정산 후보: 받은 날 전 60일 안의 지출(일시불). 그럴듯한 순서로 정렬
+ *  (이미 정산 중인 결제, 받은 돈의 배수에 가까운 금액, 가까운 날짜 우선, 받은 돈보다 작은 결제는 뒤로) */
 function settleCands(t) {
   var from = ymd(new Date(new Date(t.date + 'T00:00:00').getTime() - 60 * 864e5));
+  var base = new Date(t.date + 'T00:00:00').getTime();
   return realTx().filter(function (o) {
     return (o.type === '지출' || o.type === '확인 필요') && o.share == null && !o.fullCanceled && o.date <= t.date && o.date >= from;
-  }).sort(function (a, b) { return a.when < b.when ? 1 : a.when > b.when ? -1 : 0; }).slice(0, 30);
+  }).map(function (o) {
+    var left = Math.max(0, o.amt - (o.cutAmt || 0) - (o.settledAmt || 0) + (t.settleOf === o.id ? t.amt : 0));
+    var days = Math.round((base - new Date(o.date + 'T00:00:00').getTime()) / 864e5);
+    var r = t.amt > 0 ? o.amt / t.amt : 0, n = Math.round(r);
+    var sc = 0;
+    if (t.settleOf === o.id) sc += 100;
+    if (o.settlers && o.settlers.length) sc += 4;
+    if (left < t.amt) sc -= 10;
+    if (n >= 2 && Math.abs(r - n) <= 0.05 * n) sc += 3;
+    sc += days <= 2 ? 3 : days <= 7 ? 2 : days <= 14 ? 1 : 0;
+    return { o: o, sc: sc };
+  }).sort(function (a, b) {
+    return b.sc - a.sc || (a.o.when < b.o.when ? 1 : a.o.when > b.o.when ? -1 : 0);
+  }).slice(0, 30).map(function (x) { return x.o; });
 }
 function kindOf(t) { return t.type === '정산' ? 'settle' : t.type === '저축' ? 'asset' : t.type === '이체' ? 'transfer' : t.type === '수입' ? 'income' : t.type === '지출' ? 'spend' : ''; }
 function txSheet(sh) {
@@ -1698,10 +1713,10 @@ function txSheet(sh) {
       var cands = settleCands(t), cur = d.settleId;
       h += '<div style="display:flex;flex-direction:column;gap:8px"><span class="lbl">어느 결제를 나눠 낸 돈인가요?</span>' +
         '<p style="margin:0;font-size:13px;color:var(--sub);line-height:1.5">고른 결제에서 ' + won(t.amt) + '을 빼서 내 몫만 지출로 남겨요. 수입에는 안 들어가요.</p>' +
-        (cands.length ? cands.map(function (o) {
+        (cands.length ? cands.filter(function (o, i) { return sh.settleAll || i < 5 || o.id === cur; }).map(function (o) {
           var on = cur === o.id, left = Math.max(0, o.amt - (o.cutAmt || 0) - (o.settledAmt || 0) + (t.settleOf === o.id ? t.amt : 0));
           return '<button class="assetbtn' + (on ? ' on' : '') + '" role="radio" aria-checked="' + on + '" data-a="dSettle" data-v="' + esc(o.id) + '"><span aria-hidden="true" style="font-size:20px">' + txIcon(o) + '</span><span style="flex:1;display:flex;flex-direction:column;gap:2px;min-width:0"><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(o.name || '(이름 없음)') + '</span><span style="font-size:12px;color:var(--mute)">' + md(o.date) + ' · ' + won(o.amt) + (left !== o.amt ? ' · 남은 내 몫 ' + won(left) : '') + '</span></span><span style="font-size:12px;color:var(--green);font-weight:700;white-space:nowrap">' + (on ? '→ ' + won(Math.max(0, left - t.amt)) : '') + '</span></button>';
-        }).join('') : '<p class="empty">이 날짜 전 60일 안에 지출이 없어요</p>') + '</div>';
+        }).join('') + (!sh.settleAll && cands.length > 5 ? '<button class="assetbtn" data-a="dSettleMore" style="justify-content:center;color:var(--sub);font-weight:700">다른 결제 더 보기 (' + (cands.length - 5 - (cands.slice(5).some(function (o) { return o.id === cur; }) ? 1 : 0)) + '건)</button>' : '') : '<p class="empty">이 날짜 전 60일 안에 지출이 없어요</p>') + '</div>';
     }
     if (d.kind === 'asset') {
       var list = assets();
@@ -1837,6 +1852,7 @@ var ACT = {
   dCat: function (v) { keepMemo(); S.sheet.draft.cat = v; renderSheet(); },
   dAsset: function (v) { keepMemo(); S.sheet.draft.assetId = v; renderSheet(); },
   dSettle: function (v) { keepMemo(); S.sheet.draft.settleId = v; renderSheet(); },
+  dSettleMore: function () { keepMemo(); S.sheet.settleAll = true; renderSheet(); },
   dLearn: function (v, el) { S.sheet.draft.learn = el.checked; },
   txEdit: function () { keepMemo(); S.sheet.edit = !S.sheet.edit; renderSheet(); },
   saveTx: function () {
