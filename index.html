@@ -231,6 +231,7 @@ function normTx(r) {
   t.partCanceled = /부분 취소됨/.test(memo);
   t.partCancel = t.type === '취소' && /^부분 취소/.test(memo);
   var sm = /(^|\/ )정산:(t\d+)/.exec(memo); t.settleOf = t.type === '정산' && sm ? sm[2] : '';
+  var fm = /(^|\/ )고정:([\w-]+)/.exec(memo); t.fixedOf = fm ? fm[2] : '';
   if (t.inst > 1 && (t.type === '지출' || t.type === '확인 필요')) { t.share = Math.floor(t.amt / t.inst); t.instNo = 1; }
   return t;
 }
@@ -610,30 +611,36 @@ function activeFixed(ym) {
   });
 }
 /** 이번 달 고정 지출 항목마다 실제 거래를 찾아 상태를 매겨요.
- *  가맹점키워드가 있으면 그 이름이 들어간 거래를 모두 더하고, 없으면 같은 카테고리에서 금액이 ±10% 안인 거래를 하나 찾아요.
+ *  직접 고른 결제(메모 '고정:항목id')가 있으면 그것만 써요(금액이 달라도 '나감').
+ *  아니면 가맹점키워드가 있으면 그 이름이 들어간 거래를 모두 더하고, 없으면 같은 카테고리에서 금액이 ±10%(금액변동 항목은 ±50%) 안인 거래를 하나 찾아요.
+ *  금액변동 항목은 찾기만 하면 금액이 달라도 '나감'.
  *  상태: paid 나감 · short 덜 나감 · missing 안 나감(결제일+3일 지남) · upcoming 예정 · unknown 결제일 없음 */
+function fixedTx(ym) { return allTx().filter(function (t) { return t.ym === ym && spendOf(t) > 0 && t.date <= TODAY; }); }   // 앞으로 나갈 할부 회차는 아직 안 나간 걸로
 function fixedStatus(ym) {
-  var tx = allTx().filter(function (t) { return t.ym === ym && spendOf(t) > 0 && t.date <= TODAY; });   // 앞으로 나갈 할부 회차는 아직 안 나간 걸로
+  var tx = fixedTx(ym);
   var used = {}, last = daysIn(ym), now = TODAY;
+  tx.forEach(function (t) { if (t.fixedOf) used[t.id] = 1; });   // 직접 고른 결제는 다른 항목이 자동으로 가져가지 않게
   var norm = function (x) { return String(x || '').replace(/\s/g, '').toLowerCase(); };
   var items = activeFixed(ym).filter(function (f) {
-    if (!(num(f['금액']) > 0)) return false;
+    if (!(num(f['금액']) > 0) && !isTrue(f['금액변동'])) return false;
     return !(f['주기'] === '매년' && String(f['시작월'] || '').slice(5, 7) !== ym.slice(5, 7));
   }).slice().sort(function (a, b) { return (b['가맹점키워드'] ? 1 : 0) - (a['가맹점키워드'] ? 1 : 0); });   // 키워드가 있는 것부터 짝을 지어요
   var out = items.map(function (f) {
-    var want = num(f['금액']), hits = [], fday = num(f['결제일']);
+    var want = num(f['금액']), fday = num(f['결제일']), vary = isTrue(f['금액변동']);
+    var hits = tx.filter(function (t) { return t.fixedOf === f.id; }), manual = hits.length > 0;
     // 가맹점 이름은 쉼표로 여러 개 (예: SK텔레콤,에스케이텔레콤). 결제일이 있으면 그 앞뒤 7일 안의 거래만 봐요 (같은 가맹점에서 나가는 고정비가 여럿일 때 섞이지 않게)
     var kws = String(f['가맹점키워드'] || '').split(',').map(norm).filter(Boolean);
-    if (kws.length) hits = tx.filter(function (t) {
+    if (manual) { /* 직접 고른 결제 */ }
+    else if (kws.length) hits = tx.filter(function (t) {
       if (used[t.id] || !kws.some(function (k) { return norm(t.name).indexOf(k) >= 0; })) return false;
       return !(fday > 0) || Math.abs(t.day - Math.min(fday, last)) <= 7;
     });
-    else {
-      var best = null;
+    else if (want > 0) {
+      var best = null, tol = vary ? 0.5 : 0.1;
       tx.forEach(function (t) {
         if (used[t.id] || t.cat !== f['카테고리']) return;
         var gap = Math.abs(spendOf(t) - want);
-        if (gap <= want * 0.1 && (!best || gap < Math.abs(spendOf(best) - want))) best = t;
+        if (gap <= want * tol && (!best || gap < Math.abs(spendOf(best) - want))) best = t;
       });
       if (best) hits = [best];
     }
@@ -641,9 +648,10 @@ function fixedStatus(ym) {
     var paid = hits.reduce(function (q, t) { return q + spendOf(t); }, 0), short = want - paid;
     var day = num(f['결제일']), due = day > 0 ? ym + '-' + p2(Math.min(day, last)) : '', late = false;
     if (due) { var d = new Date(due + 'T00:00:00'); d.setDate(d.getDate() + 3); late = ymd(d) <= now || ym < now.slice(0, 7); }
-    var ok = paid > 0 && short <= Math.max(1000, want * 0.02);   // 몇 원~천 원 차이는 정상
+    var ok = paid > 0 && (manual || vary || short <= Math.max(1000, want * 0.02));   // 몇 원~천 원 차이는 정상
     var st = ok ? 'paid' : paid > 0 ? (late ? 'short' : 'paid') : !due ? 'unknown' : late ? 'missing' : 'upcoming';
-    return { f: f, id: f.id, want: want, paid: paid, short: short, hits: hits, due: due, status: st, key: 'fx|' + f.id + '|' + ym + '|' + paid };
+    var plan = paid > 0 && (manual || vary) ? paid : want;   // 금액이 매달 다른 건 나간 달은 실제 금액으로
+    return { f: f, id: f.id, want: want, plan: plan, paid: paid, short: short, hits: hits, manual: manual, vary: vary, due: due, status: st, key: 'fx|' + f.id + '|' + ym + '|' + paid };
   });
   return out.sort(function (a, b) { return (a.due || '9') < (b.due || '9') ? -1 : 1; });
 }
@@ -652,9 +660,9 @@ function fixedGaps(ym) { return fixedStatus(ym).filter(function (x) { return x.s
 var FX_ST = { paid: ['나감', '#E6F7F0', 'var(--green)'], short: ['덜 나감', 'var(--warnbg)', 'var(--warn)'], missing: ['안 나감', '#FFF0F0', 'var(--red)'], upcoming: ['예정', '#EEF2FF', '#3730A3'], unknown: ['결제일 없음', '#F1F3F5', 'var(--sub)'] };
 function fixedSum(ym) {
   var list = fixedStatus(ym);
-  var plan = list.reduce(function (q, x) { return q + x.want; }, 0), paid = list.reduce(function (q, x) { return q + x.paid; }, 0);
+  var plan = list.reduce(function (q, x) { return q + x.plan; }, 0), paid = list.reduce(function (q, x) { return q + x.paid; }, 0);
   var left = list.filter(function (x) { return x.paid === 0; });
-  return { list: list, plan: plan, paid: paid, left: left, leftSum: left.reduce(function (q, x) { return q + x.want; }, 0) };
+  return { list: list, plan: plan, paid: paid, left: left, leftSum: left.reduce(function (q, x) { return q + x.plan; }, 0) };
 }
 function fixedHomeCard() {
   var ym = TODAY.slice(0, 7), F = fixedSum(ym);
@@ -673,26 +681,74 @@ function fixedMonthSheet() {
     '<div><span>아직 안 나간 예정</span><span>' + F.left.length + '건 · ' + won(F.leftSum) + '</span></div></div>' +
     '<div style="display:flex;flex-direction:column">' + F.list.map(function (x) {
       var st = FX_ST[x.status], f = x.f;
-      var sub = (num(f['결제일']) ? '매월 ' + num(f['결제일']) + '일' : '결제일 미정') + ' · 예정 ' + won(x.want) + (x.hits.length ? ' · ' + esc(x.hits[0].name) + (x.hits.length > 1 ? ' 외 ' + (x.hits.length - 1) + '건' : '') : '');
-      return '<button data-a="fixedEdit" data-v="' + esc(f.id) + '" style="border:0;border-top:1px solid #F2F4F6;background:transparent;width:100%;display:flex;align-items:center;gap:10px;padding:12px 0;text-align:left">' +
+      var sub = (num(f['결제일']) ? '매월 ' + num(f['결제일']) + '일' : '결제일 미정') + ' · ' + (x.vary ? (x.want ? '약 ' + won(x.want) : '금액 매달 다름') : '예정 ' + won(x.want)) + (x.hits.length ? ' · ' + (x.manual ? '직접 고름 ' : '') + esc(x.hits[0].name) + (x.hits.length > 1 ? ' 외 ' + (x.hits.length - 1) + '건' : '') : '');
+      return '<button data-a="fixedPick" data-v="' + esc(f.id) + '" style="border:0;border-top:1px solid #F2F4F6;background:transparent;width:100%;display:flex;align-items:center;gap:10px;padding:12px 0;text-align:left">' +
         '<span style="flex:1;display:flex;flex-direction:column;gap:3px;min-width:0"><span style="font-size:15px;font-weight:700">' + esc(f['이름']) + '</span><span style="font-size:12px;color:var(--mute)">' + sub + '</span></span>' +
         '<span style="display:flex;flex-direction:column;align-items:flex-end;gap:4px"><span style="font-size:14px;font-weight:700;white-space:nowrap">' + (x.paid ? won(x.paid) : '–') + '</span>' +
         '<span class="tag" style="background:' + st[1] + ';color:' + st[2] + '">' + st[0] + '</span></span></button>';
     }).join('') + '</div>' +
-    '<p style="margin:0;font-size:12px;color:var(--mute);line-height:1.55">항목을 누르면 결제일·금액·찾을 가맹점 이름을 고칠 수 있어요. 결제일이 없으면 안 나갔는지 판단하지 못해요.</p>';
+    '<p style="margin:0;font-size:12px;color:var(--mute);line-height:1.55">항목을 누르면 이번 달 어느 결제가 그 고정 지출인지 직접 고를 수 있어요. 결제일·금액은 그 안의 \'항목 고치기\'에서 바꿔요. 결제일이 없으면 안 나갔는지 판단하지 못해요.</p>';
 }
 function fixedGapSheet(sh) {
   var g = fixedGaps(TODAY.slice(0, 7)).filter(function (x) { return x.id === sh.id; })[0];
   if (!g) return '<h2 style="margin:0;font-size:19px;font-weight:800">이번 달 고정 지출이 다 나갔어요</h2>';
   var f = g.f;
   return '<h2 style="margin:0;font-size:19px;font-weight:800">' + esc(f['이름']) + (g.paid ? ' 금액이 예정보다 적어요' : ' 아직 안 나갔어요') + '</h2>' +
-    '<p style="margin:0;font-size:14px;color:var(--sub);line-height:1.55">' + (g.paid ? '할인을 받았거나 일부만 결제됐을 수 있어요.' : '결제일이 지났는데 이번 달 내역에서 찾지 못했어요. 알림이 빠졌거나, 결제일이 바뀌었거나, 다른 이름으로 기록됐을 수 있어요.') + '</p>' +
+    '<p style="margin:0;font-size:14px;color:var(--sub);line-height:1.55">' + (g.paid ? '할인을 받았거나 일부만 결제됐을 수 있어요. 매달 금액이 다른 항목이면 \'고정 지출 고치기\'에서 \'매달 금액이 달라요\'를 켜 두세요.' : '결제일이 지났는데 이번 달 내역에서 찾지 못했어요. 알림이 빠졌거나, 결제일이 바뀌었거나, 다른 이름으로 기록됐을 수 있어요.') + '</p>' +
     '<div class="infobox"><div><span>결제일</span><span>매월 ' + num(f['결제일']) + '일</span></div><div><span>예정 금액</span><span>' + won(g.want) + '</span></div>' +
     '<div><span>찾은 거래</span><span>' + (g.hits.length ? g.hits.map(function (t) { return esc(t.name) + ' ' + won(spendOf(t)); }).join('<br>') : '없음') + '</span></div>' +
     '<div><span>찾는 방법</span><span>' + (f['가맹점키워드'] ? '이름에 \'' + esc(f['가맹점키워드']) + '\' 포함' + (num(f['결제일']) ? ' · 결제일 앞뒤 7일' : '') : esc(f['카테고리'] || '카테고리 없음') + ' · 금액 ±10%') + '</span></div>' +
     '<div style="padding-top:8px;border-top:1px solid var(--line)"><span style="font-weight:700;color:var(--ink)">덜 나간 금액</span><span style="font-weight:800;color:var(--red)">' + won(g.short) + '</span></div></div>' +
-    '<button class="primary" data-a="fixedEdit" data-v="' + esc(f.id) + '">고정 지출 고치기</button>' +
+    '<button class="primary" data-a="fixedPick" data-v="' + esc(f.id) + '">결제 직접 고르기</button>' +
+    '<button class="secondary" data-a="fixedEdit" data-v="' + esc(f.id) + '">고정 지출 고치기</button>' +
     '<button class="secondary" data-a="dismissMissing" data-v="' + esc(g.key) + '">이번 달은 괜찮아요, 다시 안 띄우기</button>';
+}
+/** 고정 지출 직접 고르기 후보: 이번 달 지출. 이미 고른 것 → 이름·카테고리·금액·결제일이 비슷한 것 → 최근 순 */
+function fixedCands(f, ym) {
+  var want = num(f['금액']), fday = num(f['결제일']), last = daysIn(ym);
+  var norm = function (x) { return String(x || '').replace(/\s/g, '').toLowerCase(); };
+  var kws = String(f['가맹점키워드'] || '').split(',').map(norm).filter(Boolean);
+  var seen = {};
+  return fixedTx(ym).filter(function (t) {
+    var base = t.origId || t.id;
+    if (seen[base]) return false; seen[base] = 1;
+    return !t.fixedOf || t.fixedOf === f.id;   // 다른 고정 지출에 고른 결제는 빼요
+  }).map(function (t) {
+    var sc = 0, a = spendOf(t);
+    if (t.fixedOf === f.id) sc += 100;
+    if (kws.some(function (k) { return norm(t.name).indexOf(k) >= 0; })) sc += 5;
+    if (f['카테고리'] && t.cat === f['카테고리']) sc += 2;
+    if (want > 0) { var g = Math.abs(a - want) / want; sc += g <= 0.1 ? 3 : g <= 0.3 ? 1 : 0; }
+    if (fday > 0) { var dd = Math.abs(t.day - Math.min(fday, last)); sc += dd <= 3 ? 2 : dd <= 7 ? 1 : 0; }
+    return { t: t, sc: sc };
+  }).sort(function (a, b) { return b.sc - a.sc || (a.t.when < b.t.when ? 1 : a.t.when > b.t.when ? -1 : 0); })
+    .slice(0, 80).map(function (x) { return x.t; });
+}
+function fixedPickSheet(sh) {
+  var f = table('고정항목').filter(function (x) { return x.id === sh.id; })[0];
+  if (!f) return '';
+  var ym = sh.ym, x = fixedStatus(ym).filter(function (y) { return y.id === f.id; })[0];
+  var cands = fixedCands(f, ym), sel = sh.sel;
+  var shown = cands.filter(function (t, i) { return sh.all || i < 5 || sel[t.origId || t.id]; });
+  var picked = cands.filter(function (t) { return sel[t.origId || t.id]; });
+  var sum = picked.reduce(function (q, t) { return q + spendOf(t); }, 0);
+  var names = [], norm = function (v) { return String(v || '').replace(/\s/g, '').toLowerCase(); };
+  var kws = String(f['가맹점키워드'] || '').split(',').map(norm).filter(Boolean);
+  picked.forEach(function (t) { if (t.name && names.indexOf(t.name) < 0 && !kws.some(function (k) { return norm(t.name).indexOf(k) >= 0; })) names.push(t.name); });
+  var h = '<h2 style="margin:0;font-size:19px;font-weight:800">' + esc(f['이름']) + ' · ' + (+ym.slice(5, 7)) + '월 결제 고르기</h2>' +
+    '<p style="margin:0;font-size:13px;color:var(--sub);line-height:1.5">이번 달 이 고정 지출로 나간 결제를 골라 주세요. 여러 건을 골라도 되고, 금액이 예정과 달라도 \'나감\'으로 봐요.</p>' +
+    '<div class="infobox"><div><span>' + (x && x.vary ? '대략 금액' : '예정 금액') + '</span><span>' + (num(f['금액']) ? won(num(f['금액'])) : '없음') + (num(f['결제일']) ? ' · 매월 ' + num(f['결제일']) + '일' : '') + '</span></div>' +
+    (x && x.hits.length && !x.manual ? '<div><span>자동으로 찾은 결제</span><span>' + x.hits.map(function (t) { return esc(t.name) + ' ' + won(spendOf(t)); }).join('<br>') + '</span></div>' : '') +
+    '<div><span>고른 결제</span><span style="font-weight:700;color:var(--ink)">' + picked.length + '건 · ' + won(sum) + '</span></div></div>' +
+    '<div style="display:flex;flex-direction:column;gap:8px">' +
+    (cands.length ? shown.map(function (t) {
+      var b = t.origId || t.id, on = !!sel[b];
+      return '<button class="assetbtn' + (on ? ' on' : '') + '" role="checkbox" aria-checked="' + on + '" data-a="fxPickTog" data-v="' + esc(b) + '"><span aria-hidden="true" style="font-size:20px">' + txIcon(t) + '</span><span style="flex:1;display:flex;flex-direction:column;gap:2px;min-width:0"><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(t.name || '(이름 없음)') + '</span><span style="font-size:12px;color:var(--mute)">' + md(t.date) + ' · ' + won(spendOf(t)) + (t.cat ? ' · ' + esc(t.cat) : '') + (t.virtual ? ' · 할부 ' + t.instNo + '회차' : '') + '</span></span><span style="font-size:13px;color:var(--green);font-weight:800">' + (on ? '✓' : '') + '</span></button>';
+    }).join('') + (!sh.all && cands.length > shown.length ? '<button class="assetbtn" data-a="fxPickMore" style="justify-content:center;color:var(--sub);font-weight:700">다른 결제 더 보기 (' + (cands.length - shown.length) + '건)</button>' : '')
+      : '<p class="empty">이번 달 지출이 아직 없어요</p>') + '</div>';
+  if (names.length) h += '<label class="check"><input type="checkbox" data-a="fxPickLearn" ' + (sh.learn ? 'checked' : '') + '><span>다음 달부터 \'' + esc(names.join(', ')) + '\' 이름으로 자동으로 찾기</span></label>';
+  return h + '<button class="primary" data-a="fxPickSave">저장</button>' +
+    '<button class="secondary" data-a="fixedEdit" data-v="' + esc(f.id) + '">항목 고치기 (결제일·금액·찾을 이름)</button>';
 }
 function issueBtn(a, v, icon, title, sub) {
   return '<button data-a="' + a + '" data-v="' + esc(v) + '"><span aria-hidden="true" style="font-size:20px">' + icon + '</span><span style="flex:1;display:flex;flex-direction:column;gap:2px"><span style="font-size:14px;font-weight:700">' + esc(title) + '</span><span style="font-size:12px">' + esc(sub) + '</span></span>' + ICON.right + '</button>';
@@ -1598,6 +1654,7 @@ function fixedSheet(sh) {
     '<div class="two"><label class="field"><span class="lbl">주기</span><select id="xCycle"><option' + (d['주기'] !== '매년' ? ' selected' : '') + '>매월</option><option' + (d['주기'] === '매년' ? ' selected' : '') + '>매년</option></select></label><label class="field"><span class="lbl">' + (kind === '수입' ? '들어오는 날' : '결제일') + '</span><input id="xDay" inputmode="numeric" value="' + esc(d['결제일'] || '') + '" placeholder="예: 25"></label></div>' +
     '<div class="two"><label class="field"><span class="lbl">시작 월 (선택)</span><input id="xStart" type="month" value="' + esc(String(d['시작월'] || '').slice(0, 7)) + '"></label><label class="field"><span class="lbl">끝나는 월 (선택)</span><input id="xEnd" type="month" value="' + esc(String(d['종료월'] || '').slice(0, 7)) + '"></label></div>' +
     '<label class="field"><span class="lbl">' + (kind === '수입' ? '들어오는 계좌' : '결제 수단') + '</span><select id="xPay"><option value="">선택 안 함</option>' + accts.map(function (c) { return '<option value="' + esc(c.id) + '"' + (d['결제수단ID'] === c.id ? ' selected' : '') + '>' + esc(c['이름']) + '</option>'; }).join('') + '</select></label>' +
+ (kind === '지출' ? '<label class="check"><input type="checkbox" id="xVary" ' + (isTrue(d['금액변동']) ? 'checked' : '') + '><span>매달 금액이 달라요 (관리비·공과금 등) · 찾기만 하면 금액이 달라도 \'나감\'으로 봐요</span></label>' : '') +
  (kind === '지출' ? '<label class="field"><span class="lbl">찾을 가맹점 이름 (선택)</span><input id="xKw" value="' + esc(d['가맹점키워드'] || '') + '" placeholder="예: SK텔레콤,에스케이텔레콤 · 비우면 카테고리와 금액으로"></label>' : '') +
     '<label class="field"><span class="lbl">메모</span><input id="xMemo" value="' + esc(d['메모'] || '') + '"></label>' +
     '<button class="primary" data-a="saveFixed" ' + (sh.busy ? 'disabled' : '') + '>' + (sh.busy ? '저장하는 중' : '저장') + '</button>' +
@@ -1620,7 +1677,7 @@ function acctSheet(sh) {
 function renderSheet() {
   var sh = S.sheet;
   if (!sh) { layer.innerHTML = ''; document.body.style.overflow = ''; return; }
-  var F = { tx: txSheet, missing: missingSheet, add: addSheet, connect: connectSheet, addPick: addPickSheet, goal: goalSheet, inst: instSheet, groups: groupsSheet, groupForm: groupFormSheet, assetForm: assetFormSheet, debtForm: debtFormSheet, bal: balSheet, cat: catSheet, kw: kwSheet, fixed: fixedSheet, acct: acctSheet, gift: giftSheet, fixedGap: fixedGapSheet, fixedMonth: fixedMonthSheet };
+  var F = { tx: txSheet, missing: missingSheet, add: addSheet, connect: connectSheet, addPick: addPickSheet, goal: goalSheet, inst: instSheet, groups: groupsSheet, groupForm: groupFormSheet, assetForm: assetFormSheet, debtForm: debtFormSheet, bal: balSheet, cat: catSheet, kw: kwSheet, fixed: fixedSheet, acct: acctSheet, gift: giftSheet, fixedGap: fixedGapSheet, fixedMonth: fixedMonthSheet, fixedPick: fixedPickSheet };
   var inner = F[sh.kind] ? F[sh.kind](sh) : '';
   if (!inner) { S.sheet = null; layer.innerHTML = ''; return; }
   var keepScroll = layer.querySelector('.sheet');
@@ -1630,7 +1687,7 @@ function renderSheet() {
   document.body.style.overflow = 'hidden';
   var el = layer.querySelector('.sheet'); if (el && keepScroll) el.scrollTop = top;
 }
-var SYS_MEMO = /^(전액 취소|부분 취소( \(원결제 [\d,]+원\)| \(원결제를 못 찾았어요\))?|취소됨|부분 취소됨|원래 결제를 못 찾았어요|누락 의심: [\d,]+원|해석 규칙 없음: [\s\S]*|예상 금액이에요\.[\s\S]*|부채 잔액이 줄었어요|경조사:[^/]+|정산:t\d+)$/;
+var SYS_MEMO = /^(전액 취소|부분 취소( \(원결제 [\d,]+원\)| \(원결제를 못 찾았어요\))?|취소됨|부분 취소됨|원래 결제를 못 찾았어요|누락 의심: [\d,]+원|해석 규칙 없음: [\s\S]*|예상 금액이에요\.[\s\S]*|부채 잔액이 줄었어요|경조사:[^/]+|정산:t\d+|고정:[\w-]+)$/;
 /** 메모를 앱이 쓰는 표시(취소 연결 등)와 내가 쓴 메모로 나눠요 */
 function memoParts(m) {
   var sys = [], user = [];
@@ -1693,7 +1750,8 @@ function txSheet(sh) {
   } else h += '<div style="font-size:28px;font-weight:800">' + (t.share != null ? '-' + won(t.amt) : amtText(t)) + '</div>' +
     '<div style="font-size:14px;color:var(--sub);margin-top:-8px">' + dotted(t.date) + ' (' + WK[dow(t.date)] + ') ' + t.time +
     (t.inst > 1 ? ' · ' + t.inst + '개월 할부 (월 ' + won(t.share != null ? t.share : Math.floor(t.amt / t.inst)) + ')' : '') +
-    (linked ? ' · ' + (isCancel ? md(linked.date) + ' 결제의 취소' : md(linked.date) + '에 취소됨') : '') + '</div>';
+    (linked ? ' · ' + (isCancel ? md(linked.date) + ' 결제의 취소' : md(linked.date) + '에 취소됨') : '') +
+    (t.fixedOf ? (function () { var f = table('고정항목').filter(function (x) { return x.id === t.fixedOf; })[0]; return f ? ' · 고정 지출 \'' + esc(f['이름']) + '\'' : ''; })() : '') + '</div>';
   if (!sh.edit && t.settlers && t.settlers.length) h += '<div style="background:#EAF6F0;border-radius:12px;padding:12px 14px;display:flex;flex-direction:column;gap:6px;font-size:13px;color:#0F7B55"><b>정산 받은 돈 ' + won(t.settledAmt) + ' · 내 몫 ' + won(Math.max(0, t.amt - (t.cutAmt || 0) - t.settledAmt)) + '</b>' +
     t.settlers.map(function (x) { return '<span>' + md(x.date) + ' ' + esc(x.name || '(이름 없음)') + ' +' + won(x.amt) + '</span>'; }).join('') + '</div>';
   h += '<label class="field"><span class="lbl">메모</span><input id="txMemo" value="' + esc(sh.memoDraft != null ? sh.memoDraft : memoParts(t.memo).user) + '" placeholder="메모를 남겨 두세요" autocomplete="off"></label>';
@@ -1834,6 +1892,35 @@ var ACT = {
   openMissing: function (v) { S.sheet = { kind: 'missing', id: v }; renderSheet(); },
   openFixedMonth: function () { S.sheet = { kind: 'fixedMonth' }; renderSheet(); },
   openFixedGap: function (v) { S.sheet = { kind: 'fixedGap', id: v }; renderSheet(); },
+  fixedPick: function (v) {
+    var ym = TODAY.slice(0, 7), sel = {};
+    fixedTx(ym).forEach(function (t) { if (t.fixedOf === v) sel[t.origId || t.id] = true; });
+    S.sheet = { kind: 'fixedPick', id: v, ym: ym, sel: sel, prev: Object.assign({}, sel), all: false, learn: false }; renderSheet();
+  },
+  fxPickTog: function (v) { var s = S.sheet.sel; if (s[v]) delete s[v]; else s[v] = true; renderSheet(); },
+  fxPickMore: function () { S.sheet.all = true; renderSheet(); },
+  fxPickLearn: function (v, el) { S.sheet.learn = el.checked; },
+  fxPickSave: function () {
+    var sh = S.sheet, f = table('고정항목').filter(function (x) { return x.id === sh.id; })[0];
+    if (!f) return;
+    var ids = Object.keys(Object.assign({}, sh.prev, sh.sel)), n = 0, names = [];
+    ids.forEach(function (id) {
+      var t = txById(id); if (!t) return;
+      if (!!sh.sel[id] === !!sh.prev[id] && (!sh.sel[id] || t.fixedOf === f.id)) return;
+      var mp = memoParts(t.memo), sys = mp.sys.filter(function (p) { return !/^고정:/.test(p); });
+      if (sh.sel[id]) { sys.push('고정:' + f.id); if (t.name && names.indexOf(t.name) < 0) names.push(t.name); }
+      var memo = sys.concat(mp.user ? [mp.user] : []).join(' / ');
+      if (memo !== String(t.memo || '')) { commit('updateTx', { id: id, set: { '메모': memo } }, ''); n++; }
+    });
+    if (sh.learn) {
+      var norm = function (v) { return String(v || '').replace(/\s/g, '').toLowerCase(); };
+      var kw = String(f['가맹점키워드'] || '').split(',').map(function (k) { return k.trim(); }).filter(Boolean);
+      Object.keys(sh.sel).forEach(function (id) { var t = txById(id); if (t && t.name && !kw.some(function (k) { return norm(t.name).indexOf(norm(k)) >= 0; })) kw.push(t.name); });
+      commit('saveRow', { table: '고정항목', row: { id: f.id, '가맹점키워드': kw.join(',') } }, '');
+    }
+    S.sheet = null; render();
+    toast(n || sh.learn ? '저장했어요' + (sh.learn ? ' · 다음 달부터 이 이름으로 찾아요' : '') : '바뀐 게 없어요');
+  },
   dismissMissing: function (v) { S.dismissed.push(v); LS.set('gb.dismissed', S.dismissed); S.sheet = null; render(); },
   addMissing: function (v) {
     var g = cardGaps(TODAY.slice(0, 7)).filter(function (x) { return x.id === v; })[0];
@@ -1961,6 +2048,7 @@ function readFixedInputs() {
   var map = { xName: '이름', xCycle: '주기', xDay: '결제일', xStart: '시작월', xEnd: '종료월', xPay: '결제수단ID', xMemo: '메모', xKw: '가맹점키워드' };
   Object.keys(map).forEach(function (k) { if (val(k) != null) d[map[k]] = val(k).trim(); });
   if (val('xAmt') != null) d['금액'] = val('xAmt') === '' ? '' : num(val('xAmt'));
+  var vx = document.getElementById('xVary'); if (vx) d['금액변동'] = vx.checked;
 }
 Object.assign(ACT, {
   goLedger: function (v) {
@@ -2140,7 +2228,7 @@ Object.assign(ACT, {
     var d = S.sheet.draft;
     if (!String(d['이름'] || '').trim()) return toast('이름을 넣어 주세요');
     var row = { '구분': d['구분'], '이름': d['이름'].trim(), '카테고리': d['카테고리'] || '', '금액': d['금액'], '주기': d['주기'] || '매월', '결제일': d['결제일'] === '' ? '' : num(d['결제일']), '시작월': d['시작월'] || '', '종료월': d['종료월'] || '', '결제수단ID': d['결제수단ID'] || '', '메모': d['메모'] || '' };
-    if (d['구분'] === '지출') row['가맹점키워드'] = d['가맹점키워드'] || '';
+    if (d['구분'] === '지출') { row['가맹점키워드'] = d['가맹점키워드'] || ''; row['금액변동'] = isTrue(d['금액변동']) ? true : ''; }
     if (d.id) row.id = d.id;
     finish('saveRow', { table: '고정항목', row: row }, '저장했어요');
   },
