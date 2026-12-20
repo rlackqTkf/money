@@ -992,7 +992,7 @@ function assetSub(a) {
   var last = String(a['마지막갱신'] || '');
   var day = last ? md(normWhen(last).slice(0, 10)) : '';
   if (isAutoAsset(a)) {
-    var how = table('계좌카드').some(function (c) { return c['연결자산ID'] === a.id; }) ? '입출금 알림 잔액' : '내역에서 연결';
+    var how = a['갱신방식'] === '자동-계산' ? '알림 입출금으로 계산' : table('계좌카드').some(function (c) { return c['연결자산ID'] === a.id; }) ? '입출금 알림 잔액' : '내역에서 연결';
     return ['자동 · ' + how + (day ? ' · ' + day : ''), '#0F7B55'];
   }
   if (a['현재잔액'] === '' || a['현재잔액'] == null) return ['수기 · 잔액을 넣어 주세요', '#C2410C'];
@@ -1095,7 +1095,7 @@ function assetDetailPage() {
   hist.forEach(function (l, i) {
     var before = logs[logs.length - 2 - i];
     var diff = before ? l.bal - before.bal : null;
-    var title = l.src === '내역' ? (diff != null && diff < 0 ? '연결 해제' : '내역에서 연결') : l.src === '알림' ? '알림 잔액 갱신' : '잔액 업데이트';
+    var title = l.src === '계산' ? '알림 입출금 반영' : l.src === '내역' ? (diff != null && diff < 0 ? '연결 해제' : '내역에서 연결') : l.src === '알림' ? '알림 잔액 갱신' : '잔액 업데이트';
     h += '<div class="row" style="gap:12px;padding:12px 0;border-top:1px solid #F2F4F6"><span style="flex:1;display:flex;flex-direction:column;gap:2px"><span style="font-size:15px">' + title + '</span><span style="font-size:12px;color:var(--mute)">' + dotted(l.when.slice(0, 10)) + ' ' + l.when.slice(11, 16) + ' · 잔액 ' + won(l.bal) + '</span></span>' +
       '<span style="font-size:15px;font-weight:700;color:' + (diff == null ? 'var(--ink)' : diff >= 0 ? '#1F4FC7' : 'var(--red)') + '">' + (diff == null ? won(l.bal) : signed(diff)) + '</span></div>';
   });
@@ -1121,7 +1121,8 @@ function debtDetailPage() {
   return h;
 }
 function bulkPage() {
-  var list = assets().filter(function (a) { return !isAutoAsset(a); }).sort(function (x, y) { return (MANUAL_KINDS.indexOf(x['종류']) < 0) - (MANUAL_KINDS.indexOf(y['종류']) < 0); });
+  // 값이 날마다 오르내리는 주식·코인·연금(현금)만. 보증금처럼 계약 때만 바뀌는 건 자산 화면에서 직접 고쳐요
+  var list = assets().filter(function (a) { return !isAutoAsset(a) && MANUAL_KINDS.indexOf(a['종류']) >= 0; });
   var auto = assets().filter(isAutoAsset).map(function (a) { return a['이름']; });
   var vals = S.page.vals || {};
   var h = '<div class="view">' + backBar('', '자산') + '<div style="padding:0 4px;display:flex;flex-direction:column;gap:4px"><h1 style="margin:0;font-size:22px;font-weight:800">수기 자산 업데이트</h1><span style="font-size:13px;color:var(--mute)">' + dotted(TODAY) + ' 기준 · 바뀐 자산만 새 잔액을 넣으면 돼요</span></div>' +
@@ -1133,6 +1134,7 @@ function bulkPage() {
   });
   if (!list.length) h += '<p class="empty">수기로 업데이트할 자산이 없어요</p>';
   h += '</section>' + (auto.length ? '<p style="margin:0;padding:0 4px;font-size:12px;color:var(--mute);line-height:1.5">알림이나 내역으로 자동 갱신되는 자산(' + esc(auto.join(', ')) + ')은 여기 나오지 않아요.</p>' : '') +
+    '<p style="margin:0;padding:0 4px;font-size:12px;color:var(--mute);line-height:1.5">보증금처럼 계약할 때만 바뀌는 자산은 자산 화면에서 눌러 직접 고쳐요.</p>' +
     '<button class="primary" data-a="saveBulk" ' + (S.page.busy ? 'disabled' : '') + '>' + (S.page.busy ? '저장하는 중' : '업데이트 저장') + '</button></div>';
   return h;
 }
@@ -1687,7 +1689,7 @@ function renderSheet() {
   document.body.style.overflow = 'hidden';
   var el = layer.querySelector('.sheet'); if (el && keepScroll) el.scrollTop = top;
 }
-var SYS_MEMO = /^(전액 취소|부분 취소( \(원결제 [\d,]+원\)| \(원결제를 못 찾았어요\))?|취소됨|부분 취소됨|원래 결제를 못 찾았어요|누락 의심: [\d,]+원|해석 규칙 없음: [\s\S]*|예상 금액이에요\.[\s\S]*|부채 잔액이 줄었어요|경조사:[^/]+|정산:t\d+|고정:[\w-]+)$/;
+var SYS_MEMO = /^(전액 취소|부분 취소( \(원결제 [\d,]+원\)| \(원결제를 못 찾았어요\))?|취소됨|부분 취소됨|원래 결제를 못 찾았어요|누락 의심: [\d,]+원|해석 규칙 없음: [\s\S]*|예상 금액이에요\.[\s\S]*|부채 잔액이 줄었어요|경조사:[^/]+|정산:t\d+|고정:[\w-]+|잔액:a_[\w-]+:[+-])$/;
 /** 메모를 앱이 쓰는 표시(취소 연결 등)와 내가 쓴 메모로 나눠요 */
 function memoParts(m) {
   var sys = [], user = [];
@@ -2157,7 +2159,7 @@ Object.assign(ACT, {
     var row = { '이름': d['이름'].trim(), '종류': d['종류'], '메모': d['메모'] || '', '숨김': !!d['숨김'], '그룹': d['그룹'] || '' };
     if (d.id) row.id = d.id;
     else { row['현재잔액'] = num(d['현재잔액']); row['갱신방식'] = '수기'; row['유동성'] = d['종류'] === '연금' ? '비유동' : '유동'; row['정렬'] = nextSort('자산'); }
-    row['갱신방식'] = d.link ? '자동-알림' : (/내역/.test(String(d['갱신방식'] || '')) ? '자동-내역' : '수기');
+    row['갱신방식'] = d.link ? (d['갱신방식'] === '자동-계산' ? '자동-계산' : '자동-알림') : (/내역/.test(String(d['갱신방식'] || '')) ? '자동-내역' : '수기');
     commit('saveRow', { table: '자산', row: row }, '저장했어요');
     if (sh.prevLink && sh.prevLink !== d.link) commit('saveRow', { table: '계좌카드', row: { id: sh.prevLink, '연결자산ID': '' } });
     if (d.link && d.link !== sh.prevLink) commit('saveRow', { table: '계좌카드', row: { id: d.link, '연결자산ID': row.id } });
