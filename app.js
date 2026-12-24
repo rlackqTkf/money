@@ -665,11 +665,16 @@ function fixedHomeCard() {
   var ym = TODAY.slice(0, 7), F = fixedSum(ym);
   if (!F.list.length) return '';
   var pct = F.plan ? Math.min(1, F.paid / F.plan) : 0;
-  return '<button class="card" data-a="openFixedMonth" style="border:0;text-align:left;width:100%;display:flex;flex-direction:column;gap:10px">' +
-    '<div class="row" style="justify-content:space-between;width:100%"><h2 class="h2">이번 달 고정 지출</h2><span style="display:flex;align-items:center;gap:4px;font-size:14px;font-weight:700;color:var(--blue2)">' + Math.round(pct * 100) + '%' + ICON.right + '</span></div>' +
-    '<div class="bar" role="img" aria-label="고정 지출 ' + Math.round(pct * 100) + '% 나감"><i style="width:' + Math.round(pct * 100) + '%"></i></div>' +
-    '<div style="font-size:14px"><b>' + won(F.paid) + '</b><span style="color:var(--mute)"> 나감 / 예정 ' + won(F.plan) + '</span></div>' +
-    '<div style="font-size:12px;color:var(--mute);line-height:1.5">' + (F.left.length ? '남은 예정 ' + F.left.length + '건 ' + won(F.leftSum) + ' · ' + esc(F.left.map(function (x) { return x.f['이름']; }).join(', ')) : '이번 달 고정 지출이 모두 나갔어요') + '</div></button>';
+  return '<button class="card meters" data-a="openFixedMonth">' + meterRows('이번 달 고정 지출', pct, '고정 지출 나간 비율',
+    '<b>' + won(F.paid) + '</b> 나감 / 예정 ' + won(F.plan),
+    F.left.length ? '남은 예정 ' + F.left.length + '건 ' + won(F.leftSum) + ' · ' + esc(F.left.map(function (x) { return x.f['이름']; }).join(', ')) : '이번 달 고정 지출이 모두 나갔어요') + '</button>';
+}
+/** 홈 블록 속 내용: 제목과 %, 막대, 큰 줄, 작은 설명(두 줄 자리, 넘치면 …). 고정 지출과 목표가 같이 써서 크기가 같아요. big·sub는 이미 esc한 것 */
+function meterRows(title, pct, label, big, sub) {
+  var p = Math.round(pct * 100) + '%';
+  return '<div class="meter"><div class="m-top"><h2 class="h2">' + esc(title) + '</h2><span class="m-pct">' + p + ICON.right + '</span></div>' +
+    '<div class="bar" role="img" aria-label="' + label + ' ' + p + '"><i style="width:' + p + '"></i></div>' +
+    '<div class="m-big">' + big + '</div><div class="m-sub">' + sub + '</div></div>';
 }
 function fixedMonthSheet() {
   var F = fixedSum(TODAY.slice(0, 7));
@@ -762,24 +767,19 @@ function goalCard() {
   if (!goals.length) return '';
   var nw = netWorth();
   var nowIdx = NOW.getFullYear() * 12 + NOW.getMonth() + 1;
-  var h = '<section class="card" style="display:flex;flex-direction:column;gap:14px"><div class="row" style="justify-content:space-between"><h2 class="h2">목표</h2><button data-a="goGoals" style="border:0;background:transparent;font-size:13px;color:var(--sub);padding:6px">수정</button></div>';
-  goals.forEach(function (g) {
+  var sep = goals.length > 1 ? ' · ' : '<br>';   // 목표가 하나면 고정 지출 블록과 같은 크기, 여럿이면 한 블록에 이어서
+  return '<button class="card meters" data-a="goGoals">' + goals.map(function (g) {
     var base = g['기준'] === '자산 합계' ? { net: assetTotal(), filled: nw.filled } : nw;
     var target = num(g['목표금액']);
-    var gm = String(g['목표월'] || '').slice(0, 7);
+    var gm = String(g['목표월'] || '').slice(0, 7), until = gm.replace('-', '.');
     var left = gm ? (+gm.slice(0, 4) * 12 + +gm.slice(5, 7)) - nowIdx : 0;
-    var gap = target - base.net;
-    var pct = Math.max(0, Math.min(1, base.net / target));
-    var line;
-    if (!nw.filled) line = '자산 잔액을 넣으면 매달 얼마씩 모아야 하는지 알려줘요';
-    else if (gap <= 0) line = '이미 달성했어요';
-    else if (left <= 0) line = '목표 시점이 지났어요 · ' + won(gap) + ' 남았어요';
-    else line = '월 <b style="color:var(--ink)">' + won(Math.ceil(gap / left / 1000) * 1000) + '</b>씩 모으면 돼요 · ' + left + '개월 남음';
-    h += '<div style="display:flex;flex-direction:column;gap:8px"><div class="row" style="justify-content:space-between;gap:8px"><span style="font-size:15px;font-weight:700">' + esc(g['이름']) + '</span><span style="font-size:13px;color:var(--mute);white-space:nowrap">' + (gm ? gm.replace('-', '.') + ' · ' : '') + won(target) + '</span></div>' +
-      '<div class="bar" role="img" aria-label="진행률 ' + Math.round(pct * 100) + '%"><i style="width:' + (nw.filled ? Math.round(pct * 100) : 0) + '%"></i></div>' +
-      '<span style="font-size:13px;color:var(--sub)">' + line + '</span></div>';
-  });
-  return h + '</section>';
+    var gap = target - base.net, big, tail;
+    if (!nw.filled) { big = '자산 잔액을 먼저 넣어 주세요'; tail = '매달 얼마씩 모아야 하는지 알려줘요'; }
+    else if (gap <= 0) { big = '<b>이미 달성했어요</b>'; tail = gm ? '목표 시점 ' + until : ''; }
+    else if (left > 0) { big = '월 <b>' + won(Math.ceil(gap / left / 1000) * 1000) + '</b>씩 모으면 돼요'; tail = until + '까지 ' + left + '개월 남음'; }
+    else { big = '<b>' + won(gap) + '</b> 남았어요'; tail = gm ? '목표 시점(' + until + ')이 지났어요' : '목표 시점을 정하면 매달 모을 금액을 알려줘요'; }
+    return meterRows('목표 · ' + g['이름'], nw.filled ? Math.max(0, Math.min(1, base.net / target)) : 0, '목표 진행률', big, '목표 금액 ' + won(target) + (tail ? sep + esc(tail) : ''));
+  }).join('') + '</button>';
 }
 
 /* ---------- 내역 ---------- */
