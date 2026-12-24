@@ -173,6 +173,11 @@ function md(date) { return date.slice(5, 7) + '.' + date.slice(8, 10); }
 function dotted(date) { return date.slice(0, 4) + '.' + md(date); }
 var WK = ['일', '월', '화', '수', '목', '금', '토'];
 function dow(date) { return new Date(+date.slice(0, 4), +date.slice(5, 7) - 1, +date.slice(8, 10)).getDay(); }
+function addDays(date, n) { var d = new Date(date + 'T00:00:00'); d.setDate(d.getDate() + n); return ymd(d); }
+function dayGap(a, b) { return Math.round(Math.abs(new Date(a + 'T00:00:00') - new Date(b + 'T00:00:00')) / 864e5); }
+function monthOf(ym) { return +ym.slice(5, 7) + '월'; }
+/** 달이 바뀌고 열흘 동안은 지난달 것도 같이 확인해요 (월말에 나갈 돈은 다음 달 초가 돼야 안 나간 걸 알 수 있어요) */
+function checkMonths() { var ym = TODAY.slice(0, 7); return +TODAY.slice(8, 10) <= 10 ? [shiftYM(ym, -1), ym] : [ym]; }
 function daysIn(ym) { return new Date(+ym.slice(0, 4), +ym.slice(5, 7), 0).getDate(); }
 function shiftYM(ym, d) { var y = +ym.slice(0, 4), m = +ym.slice(5, 7) + d; while (m < 1) { m += 12; y--; } while (m > 12) { m -= 12; y++; } return y + '-' + p2(m); }
 function isTrue(v) { return v === true || v === 'TRUE' || v === 'true'; }
@@ -233,7 +238,7 @@ function normTx(r) {
   t.partCanceled = /부분 취소됨/.test(memo);
   t.partCancel = t.type === '취소' && /^부분 취소/.test(memo);
   var sm = /(^|\/ )정산:(t\d+)/.exec(memo); t.settleOf = t.type === '정산' && sm ? sm[2] : '';
-  var fm = /(^|\/ )고정:([\w-]+)/.exec(memo); t.fixedOf = fm ? fm[2] : '';
+  var fm = /(^|\/ )고정:([\w-]+)(?:@(\d{4}-\d\d))?/.exec(memo); t.fixedOf = fm ? fm[2] : ''; t.fixedYm = fm && fm[3] || '';   // '@2026-12'는 그 달 몫이라는 표시
   if (t.inst > 1 && (t.type === '지출' || t.type === '확인 필요')) { t.share = Math.floor(t.amt / t.inst); t.instNo = 1; }
   return t;
 }
@@ -650,8 +655,8 @@ function homeView() {
   var today = month.filter(function (t) { return t.date === TODAY && spendOf(t) !== 0; });
   var todaySum = today.reduce(function (s, t) { return s + spendOf(t); }, 0);
   var unc = tx.filter(function (t) { return t.type === '확인 필요'; });
-  var missing = cardGaps(ym).filter(function (g) { return S.dismissed.indexOf(g.key) < 0; });
-  var fxGaps = fixedGaps(ym).filter(function (g) { return S.dismissed.indexOf(g.key) < 0; });
+  var missing = cardGaps().filter(function (g) { return S.dismissed.indexOf(g.key) < 0; });
+  var fxGaps = fixedGaps().filter(function (g) { return S.dismissed.indexOf(g.key) < 0; });
   var recent = tx.filter(function (t) { return t.date <= TODAY; }).sort(function (a, b) { return a.when < b.when ? 1 : -1; }).slice(0, 5);   // 앞으로 나갈 할부 회차는 빼고
   var h = '<div class="view">' + statusBanner() +
     '<div class="row" style="justify-content:space-between;padding:0 4px">' +
@@ -669,11 +674,12 @@ function homeView() {
     h += '<section class="issue"><span style="font-size:13px;font-weight:700;color:var(--warn);padding-bottom:4px">확인이 필요해요</span>';
     if (unc.length) h += issueBtn('goAlert', '', '❓', '분류 안 된 내역 ' + unc.length + '건', '자동으로 기록했지만 카테고리를 못 정했어요');
     missing.forEach(function (g) {
-      h += issueBtn('openMissing', g.key, '🔍', g.name + ' ' + won(g.gap) + ' 빠진 것 같아요', md(g.to.date) + ' ' + g.to.time + ' ' + g.to.name + ' 결제 전' + (g.from.date !== g.to.date ? ' (' + md(g.from.date) + ' ' + g.from.time + ' 이후)' : ' (' + g.from.time + ' 이후)'));
+      h += issueBtn('openMissing', g.key, '🔍', g.name + ' ' + won(g.gap) + ' 빠진 것 같아요', md(g.to.date) + ' ' + g.to.time + ' ' + g.to.name + (g.to.type === '취소' ? ' 취소 전' : ' 결제 전') + (g.from.date !== g.to.date ? ' (' + md(g.from.date) + ' ' + g.from.time + ' 이후)' : ' (' + g.from.time + ' 이후)'));
     });
     fxGaps.forEach(function (g) {
-      h += issueBtn('openFixedGap', g.id, '🗓️', g.paid ? g.f['이름'] + ' ' + won(g.short) + ' 덜 나갔어요' : g.f['이름'] + ' 아직 안 나갔어요',
-        '매월 ' + num(g.f['결제일']) + '일 · 예정 ' + won(g.want) + (g.paid ? ' · 찾은 금액 ' + won(g.paid) : ''));
+      var whose = (g.ym === ym ? '' : monthOf(g.ym) + ' ') + g.f['이름'];
+      h += issueBtn('openFixedGap', g.id + '|' + g.ym, '🗓️', g.paid ? whose + ' ' + won(g.short) + ' 덜 나갔어요' : whose + ' 아직 안 나갔어요',
+        '매월 ' + num(g.f['결제일']) + '일 · ' + (g.want ? '예정 ' + won(g.want) : '금액 매달 다름') + (g.paid ? ' · 찾은 금액 ' + won(g.paid) : ''));
     });
     h += '</section>';
   }
@@ -702,16 +708,22 @@ function activeFixed(ym) {
     return true;
   });
 }
-/** 이번 달 고정 지출 항목마다 실제 거래를 찾아 상태를 매겨요.
+/** 고정 지출 항목마다 그 달 몫으로 나간 거래를 찾아 상태를 매겨요.
  *  직접 고른 결제(메모 '고정:항목id')가 있으면 그것만 써요(금액이 달라도 '나감').
  *  아니면 가맹점키워드가 있으면 그 이름이 들어간 거래를 모두 더하고, 없으면 같은 카테고리에서 금액이 ±10%(금액변동 항목은 ±50%) 안인 거래를 하나 찾아요.
+ *  그 달에서 못 찾으면 결제일 앞뒤 7일 안에서 옆 달까지 봐요 (31일 결제가 주말이라 다음 달 2일에 나간 경우).
  *  금액변동 항목은 찾기만 하면 금액이 달라도 '나감'.
  *  상태: paid 나감 · short 덜 나감 · missing 안 나감(결제일+3일 지남) · upcoming 예정 · unknown 결제일 없음 */
-function fixedTx(ym) { return allTx().filter(function (t) { return t.ym === ym && spendOf(t) > 0 && t.date <= TODAY; }); }   // 앞으로 나갈 할부 회차는 아직 안 나간 걸로
-function fixedStatus(ym) {
-  var tx = fixedTx(ym);
-  var used = {}, last = daysIn(ym), now = TODAY;
+/** 그 달과 앞뒤 며칠의 지출. 앞으로 나갈 할부 회차는 아직 안 나간 걸로 */
+function fixedTx(ym, pad, all) {
+  var a = addDays(ym + '-01', -pad), b = addDays(ym + '-' + p2(daysIn(ym)), pad);
+  return (all || allTx()).filter(function (t) { return t.date >= a && t.date <= b && t.date <= TODAY && spendOf(t) > 0; });
+}
+function fixedStatus(ym, back, all) {
+  all = all || allTx(); if (back == null) back = 2;
+  var tx = fixedTx(ym, 7, all), used = {}, last = daysIn(ym);
   tx.forEach(function (t) { if (t.fixedOf) used[t.id] = 1; });   // 직접 고른 결제는 다른 항목이 자동으로 가져가지 않게
+  if (back) fixedStatus(shiftYM(ym, -1), back - 1, all).forEach(function (x) { x.hits.forEach(function (t) { used[t.id] = 1; }); });   // 지난달 몫으로 이미 나간 것
   var norm = function (x) { return String(x || '').replace(/\s/g, '').toLowerCase(); };
   var items = activeFixed(ym).filter(function (f) {
     if (!(num(f['금액']) > 0) && !isTrue(f['금액변동'])) return false;
@@ -719,36 +731,43 @@ function fixedStatus(ym) {
   }).slice().sort(function (a, b) { return (b['가맹점키워드'] ? 1 : 0) - (a['가맹점키워드'] ? 1 : 0); });   // 키워드가 있는 것부터 짝을 지어요
   var out = items.map(function (f) {
     var want = num(f['금액']), fday = num(f['결제일']), vary = isTrue(f['금액변동']);
-    var hits = tx.filter(function (t) { return t.fixedOf === f.id; }), manual = hits.length > 0;
+    var due = fday > 0 ? ym + '-' + p2(Math.min(fday, last)) : '';
+    var hits = all.filter(function (t) { return t.fixedOf === f.id && (t.fixedYm || t.ym) === ym && t.date <= TODAY && spendOf(t) > 0; }), manual = hits.length > 0;
     // 가맹점 이름은 쉼표로 여러 개 (예: SK텔레콤,에스케이텔레콤). 결제일이 있으면 그 앞뒤 7일 안의 거래만 봐요 (같은 가맹점에서 나가는 고정비가 여럿일 때 섞이지 않게)
     var kws = String(f['가맹점키워드'] || '').split(',').map(norm).filter(Boolean);
+    var off = function (t) { return Math.abs(spendOf(t) - want); }, near = function (t) { return !due || dayGap(t.date, due) <= 7; };
     if (manual) { /* 직접 고른 결제 */ }
-    else if (kws.length) hits = tx.filter(function (t) {
-      if (used[t.id] || !kws.some(function (k) { return norm(t.name).indexOf(k) >= 0; })) return false;
-      return !(fday > 0) || Math.abs(t.day - Math.min(fday, last)) <= 7;
-    });
-    else if (want > 0) {
-      var best = null, tol = vary ? 0.5 : 0.1;
+    else if (kws.length) {
+      var named = tx.filter(function (t) { return !used[t.id] && near(t) && kws.some(function (k) { return norm(t.name).indexOf(k) >= 0; }); });
+      hits = named.filter(function (t) { return t.ym === ym; });
+      if (!hits.length && due) hits = named.filter(function (t) { return !want || off(t) <= Math.max(1000, want * (vary ? 0.5 : 0.1)); });
+    } else if (want > 0) {
+      var best = null, bestSc = null;
       tx.forEach(function (t) {
-        if (used[t.id] || t.cat !== f['카테고리']) return;
-        var gap = Math.abs(spendOf(t) - want);
-        if (gap <= want * tol && (!best || gap < Math.abs(spendOf(best) - want))) best = t;
+        if (used[t.id] || t.cat !== f['카테고리'] || off(t) > want * (vary ? 0.5 : 0.1)) return;
+        if (t.ym !== ym && (!due || !near(t))) return;
+        var sc = [near(t) ? 0 : 1, t.ym === ym ? 0 : 1, off(t), due ? dayGap(t.date, due) : 0];   // 결제일 근처 → 그 달 → 비슷한 금액 → 가까운 날짜
+        for (var i = 0; best && i < 4; i++) { if (sc[i] < bestSc[i]) break; if (sc[i] > bestSc[i] || i === 3) return; }
+        best = t; bestSc = sc;
       });
       if (best) hits = [best];
     }
     hits.forEach(function (t) { used[t.id] = 1; });
     var paid = hits.reduce(function (q, t) { return q + spendOf(t); }, 0), short = want - paid;
-    var day = num(f['결제일']), due = day > 0 ? ym + '-' + p2(Math.min(day, last)) : '', late = false;
-    if (due) { var d = new Date(due + 'T00:00:00'); d.setDate(d.getDate() + 3); late = ymd(d) <= now || ym < now.slice(0, 7); }
+    var late = !!due && addDays(due, 3) <= TODAY;
     var ok = paid > 0 && (manual || vary || short <= Math.max(1000, want * 0.02));   // 몇 원~천 원 차이는 정상
     var st = ok ? 'paid' : paid > 0 ? (late ? 'short' : 'paid') : !due ? 'unknown' : late ? 'missing' : 'upcoming';
     var plan = paid > 0 && (manual || vary) ? paid : want;   // 금액이 매달 다른 건 나간 달은 실제 금액으로
-    return { f: f, id: f.id, want: want, plan: plan, paid: paid, short: short, hits: hits, manual: manual, vary: vary, due: due, status: st, key: 'fx|' + f.id + '|' + ym + '|' + paid };
+    return { f: f, id: f.id, ym: ym, want: want, plan: plan, paid: paid, short: short, hits: hits, manual: manual, vary: vary, due: due, status: st, key: 'fx|' + f.id + '|' + ym + '|' + paid };
   });
   return out.sort(function (a, b) { return (a.due || '9') < (b.due || '9') ? -1 : 1; });
 }
 /** 결제일이 3일 지났는데 못 찾았거나 덜 나간 것만 (홈 경고용) */
-function fixedGaps(ym) { return fixedStatus(ym).filter(function (x) { return x.status === 'missing' || x.status === 'short'; }); }
+function fixedGaps() {
+  var all = allTx(), out = [];
+  checkMonths().forEach(function (ym) { out = out.concat(fixedStatus(ym, 2, all).filter(function (x) { return x.status === 'missing' || x.status === 'short'; })); });
+  return out;
+}
 var FX_ST = { paid: ['나감', '#E6F7F0', 'var(--green)'], short: ['덜 나감', 'var(--warnbg)', 'var(--warn)'], missing: ['안 나감', '#FFF0F0', 'var(--red)'], upcoming: ['예정', '#EEF2FF', '#3730A3'], unknown: ['결제일 없음', '#F1F3F5', 'var(--sub)'] };
 function fixedSum(ym) {
   var list = fixedStatus(ym);
@@ -782,36 +801,37 @@ function fixedMonthSheet() {
     '<p style="margin:0;font-size:12px;color:var(--mute);line-height:1.55">항목을 누르면 이번 달 어느 결제가 그 고정 지출인지 직접 고를 수 있어요. 결제일·금액은 그 안의 \'항목 고치기\'에서 바꿔요. 결제일이 없으면 안 나갔는지 판단하지 못해요.</p>';
 }
 function fixedGapSheet(sh) {
-  var g = fixedGaps(TODAY.slice(0, 7)).filter(function (x) { return x.id === sh.id; })[0];
-  if (!g) return '<h2 style="margin:0;font-size:19px;font-weight:800">이번 달 고정 지출이 다 나갔어요</h2>';
-  var f = g.f;
-  return '<h2 style="margin:0;font-size:19px;font-weight:800">' + esc(f['이름']) + (g.paid ? ' 금액이 예정보다 적어요' : ' 아직 안 나갔어요') + '</h2>' +
-    '<p style="margin:0;font-size:14px;color:var(--sub);line-height:1.55">' + (g.paid ? '할인을 받았거나 일부만 결제됐을 수 있어요. 매달 금액이 다른 항목이면 \'고정 지출 고치기\'에서 \'매달 금액이 달라요\'를 켜 두세요.' : '결제일이 지났는데 이번 달 내역에서 찾지 못했어요. 알림이 빠졌거나, 결제일이 바뀌었거나, 다른 이름으로 기록됐을 수 있어요.') + '</p>' +
-    '<div class="infobox"><div><span>결제일</span><span>매월 ' + num(f['결제일']) + '일</span></div><div><span>예정 금액</span><span>' + won(g.want) + '</span></div>' +
+  var g = fixedGaps().filter(function (x) { return x.id + '|' + x.ym === sh.id; })[0];
+  if (!g) return '<h2 style="margin:0;font-size:19px;font-weight:800">이 고정 지출은 나갔어요</h2>';
+  var f = g.f, mon = monthOf(g.ym), old = g.ym !== TODAY.slice(0, 7);
+  return '<h2 style="margin:0;font-size:19px;font-weight:800">' + (old ? mon + ' ' : '') + esc(f['이름']) + (g.paid ? ' 금액이 예정보다 적어요' : ' 아직 안 나갔어요') + '</h2>' +
+    '<p style="margin:0;font-size:14px;color:var(--sub);line-height:1.55">' + (g.paid ? '할인을 받았거나 일부만 결제됐을 수 있어요. 매달 금액이 다른 항목이면 \'고정 지출 고치기\'에서 \'매달 금액이 달라요\'를 켜 두세요.' : '결제일이 지났는데 ' + mon + ' 내역' + (g.due.slice(8) > '21' ? '과 다음 달 초' : '') + '에서 찾지 못했어요. 알림이 빠졌거나, 결제일이 바뀌었거나, 다른 이름으로 기록됐을 수 있어요.') + '</p>' +
+    '<div class="infobox"><div><span>결제일</span><span>매월 ' + num(f['결제일']) + '일</span></div><div><span>예정 금액</span><span>' + (g.want ? won(g.want) : '매달 다름') + '</span></div>' +
     '<div><span>찾은 거래</span><span>' + (g.hits.length ? g.hits.map(function (t) { return esc(t.name) + ' ' + won(spendOf(t)); }).join('<br>') : '없음') + '</span></div>' +
     '<div><span>찾는 방법</span><span>' + (f['가맹점키워드'] ? '이름에 \'' + esc(f['가맹점키워드']) + '\' 포함' + (num(f['결제일']) ? ' · 결제일 앞뒤 7일' : '') : esc(f['카테고리'] || '카테고리 없음') + ' · 금액 ±10%') + '</span></div>' +
-    '<div style="padding-top:8px;border-top:1px solid var(--line)"><span style="font-weight:700;color:var(--ink)">덜 나간 금액</span><span style="font-weight:800;color:var(--red)">' + won(g.short) + '</span></div></div>' +
-    '<button class="primary" data-a="fixedPick" data-v="' + esc(f.id) + '">결제 직접 고르기</button>' +
+    (g.want ? '<div style="padding-top:8px;border-top:1px solid var(--line)"><span style="font-weight:700;color:var(--ink)">덜 나간 금액</span><span style="font-weight:800;color:var(--red)">' + won(g.short) + '</span></div>' : '') + '</div>' +
+    '<button class="primary" data-a="fixedPick" data-v="' + esc(g.id + '|' + g.ym) + '">결제 직접 고르기</button>' +
     '<button class="secondary" data-a="fixedEdit" data-v="' + esc(f.id) + '">고정 지출 고치기</button>' +
-    '<button class="secondary" data-a="dismissMissing" data-v="' + esc(g.key) + '">이번 달은 괜찮아요, 다시 안 띄우기</button>';
+    '<button class="secondary" data-a="dismissMissing" data-v="' + esc(g.key) + '">' + (old ? mon + '은' : '이번 달은') + ' 괜찮아요, 다시 안 띄우기</button>';
 }
-/** 고정 지출 직접 고르기 후보: 이번 달 지출. 이미 고른 것 → 이름·카테고리·금액·결제일이 비슷한 것 → 최근 순 */
+/** 고정 지출 직접 고르기 후보: 그 달 지출과 결제일 앞뒤 2주. 이미 고른 것 → 이름·카테고리·금액·결제일이 비슷한 것 → 최근 순 */
 function fixedCands(f, ym) {
-  var want = num(f['금액']), fday = num(f['결제일']), last = daysIn(ym);
+  var want = num(f['금액']), fday = num(f['결제일']), due = fday > 0 ? ym + '-' + p2(Math.min(fday, daysIn(ym))) : '';
   var norm = function (x) { return String(x || '').replace(/\s/g, '').toLowerCase(); };
   var kws = String(f['가맹점키워드'] || '').split(',').map(norm).filter(Boolean);
   var seen = {};
-  return fixedTx(ym).filter(function (t) {
+  return fixedTx(ym, 14).filter(function (t) {
+    if (t.ym !== ym && (!due || t.inst > 1 || dayGap(t.date, due) > 14)) return false;
     var base = t.origId || t.id;
     if (seen[base]) return false; seen[base] = 1;
-    return !t.fixedOf || t.fixedOf === f.id;   // 다른 고정 지출에 고른 결제는 빼요
+    return !t.fixedOf || (t.fixedOf === f.id && (t.fixedYm || t.ym) === ym);   // 다른 고정 지출이나 다른 달 몫으로 고른 결제는 빼요
   }).map(function (t) {
-    var sc = 0, a = spendOf(t);
+    var sc = t.ym === ym ? 0 : -1, a = spendOf(t);
     if (t.fixedOf === f.id) sc += 100;
     if (kws.some(function (k) { return norm(t.name).indexOf(k) >= 0; })) sc += 5;
     if (f['카테고리'] && t.cat === f['카테고리']) sc += 2;
     if (want > 0) { var g = Math.abs(a - want) / want; sc += g <= 0.1 ? 3 : g <= 0.3 ? 1 : 0; }
-    if (fday > 0) { var dd = Math.abs(t.day - Math.min(fday, last)); sc += dd <= 3 ? 2 : dd <= 7 ? 1 : 0; }
+    if (due) { var dd = dayGap(t.date, due); sc += dd <= 3 ? 2 : dd <= 7 ? 1 : 0; }
     return { t: t, sc: sc };
   }).sort(function (a, b) { return b.sc - a.sc || (a.t.when < b.t.when ? 1 : a.t.when > b.t.when ? -1 : 0); })
     .slice(0, 80).map(function (x) { return x.t; });
@@ -828,7 +848,7 @@ function fixedPickSheet(sh) {
   var kws = String(f['가맹점키워드'] || '').split(',').map(norm).filter(Boolean);
   picked.forEach(function (t) { if (t.name && names.indexOf(t.name) < 0 && !kws.some(function (k) { return norm(t.name).indexOf(k) >= 0; })) names.push(t.name); });
   var h = '<h2 style="margin:0;font-size:19px;font-weight:800">' + esc(f['이름']) + ' · ' + (+ym.slice(5, 7)) + '월 결제 고르기</h2>' +
-    '<p style="margin:0;font-size:13px;color:var(--sub);line-height:1.5">이번 달 이 고정 지출로 나간 결제를 골라 주세요. 여러 건을 골라도 되고, 금액이 예정과 달라도 \'나감\'으로 봐요.</p>' +
+    '<p style="margin:0;font-size:13px;color:var(--sub);line-height:1.5">' + monthOf(ym) + ' 고정 지출로 나간 결제를 골라 주세요. 여러 건을 골라도 되고, 금액이 예정과 달라도 \'나감\'으로 봐요.</p>' +
     '<div class="infobox"><div><span>' + (x && x.vary ? '대략 금액' : '예정 금액') + '</span><span>' + (num(f['금액']) ? won(num(f['금액'])) : '없음') + (num(f['결제일']) ? ' · 매월 ' + num(f['결제일']) + '일' : '') + '</span></div>' +
     (x && x.hits.length && !x.manual ? '<div><span>자동으로 찾은 결제</span><span>' + x.hits.map(function (t) { return esc(t.name) + ' ' + won(spendOf(t)); }).join('<br>') + '</span></div>' : '') +
     '<div><span>고른 결제</span><span style="font-weight:700;color:var(--ink)">' + picked.length + '건 · ' + won(sum) + '</span></div></div>' +
@@ -837,7 +857,7 @@ function fixedPickSheet(sh) {
       var b = t.origId || t.id, on = !!sel[b];
       return '<button class="assetbtn' + (on ? ' on' : '') + '" role="checkbox" aria-checked="' + on + '" data-a="fxPickTog" data-v="' + esc(b) + '"><span aria-hidden="true" style="font-size:20px">' + txIcon(t) + '</span><span style="flex:1;display:flex;flex-direction:column;gap:2px;min-width:0"><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(t.name || '(이름 없음)') + '</span><span style="font-size:12px;color:var(--mute)">' + md(t.date) + ' · ' + won(spendOf(t)) + (t.cat ? ' · ' + esc(t.cat) : '') + (t.virtual ? ' · 할부 ' + t.instNo + '회차' : '') + '</span></span><span style="font-size:13px;color:var(--green);font-weight:800">' + (on ? '✓' : '') + '</span></button>';
     }).join('') + (!sh.all && cands.length > shown.length ? '<button class="assetbtn" data-a="fxPickMore" style="justify-content:center;color:var(--sub);font-weight:700">다른 결제 더 보기 (' + (cands.length - shown.length) + '건)</button>' : '')
-      : '<p class="empty">이번 달 지출이 아직 없어요</p>') + '</div>';
+      : '<p class="empty">' + monthOf(ym) + ' 지출이 아직 없어요</p>') + '</div>';
   if (names.length) h += '<label class="check"><input type="checkbox" data-a="fxPickLearn" ' + (sh.learn ? 'checked' : '') + '><span>다음 달부터 \'' + esc(names.join(', ')) + '\' 이름으로 자동으로 찾기</span></label>';
   return h + '<button class="primary" data-a="fxPickSave">저장</button>' +
     '<button class="secondary" data-a="fixedEdit" data-v="' + esc(f.id) + '">항목 고치기 (결제일·금액·찾을 이름)</button>';
@@ -1781,7 +1801,7 @@ function renderSheet() {
   document.body.style.overflow = 'hidden';
   var el = layer.querySelector('.sheet'); if (el && keepScroll) el.scrollTop = top;
 }
-var SYS_MEMO = /^(전액 취소|부분 취소( \(원결제 [\d,]+원\)| \(원결제를 못 찾았어요\))?|취소됨|부분 취소됨|원래 결제를 못 찾았어요|누락 의심: [\d,]+원|해석 규칙 없음: [\s\S]*|예상 금액이에요\.[\s\S]*|부채 잔액이 줄었어요|경조사:[^/]+|정산:t\d+|고정:[\w-]+|잔액:a_[\w-]+:[+-])$/;
+var SYS_MEMO = /^(전액 취소|부분 취소( \(원결제 [\d,]+원\)| \(원결제를 못 찾았어요\))?|취소됨|부분 취소됨|원래 결제를 못 찾았어요|누락 의심: [\d,]+원|해석 규칙 없음: [\s\S]*|예상 금액이에요\.[\s\S]*|부채 잔액이 줄었어요|경조사:[^/]+|정산:t\d+|고정:[\w-]+(@\d{4}-\d\d)?|잔액:a_[\w-]+:[+-])$/;
 /** 메모를 앱이 쓰는 표시(취소 연결 등)와 내가 쓴 메모로 나눠요 */
 function memoParts(m) {
   var sys = [], user = [];
@@ -1885,43 +1905,53 @@ function txSheet(sh) {
   h += '<button class="textbtn" data-a="delTx">이 내역 삭제</button>';
   return h;
 }
-/** 카드별 이번 달 누적금액과 기록한 결제를 비교해요. 직접 추가한 결제도 함께 계산해서, 채우면 경고가 사라져요 */
-/** 카드 누적금액으로 빠진 결제 찾기. 알림과 알림 사이 구간마다 따로 계산해요.
- *  구간 차이 = (이번 누적 − 앞 누적) − 이번 결제 + 그 사이 취소. 직접 넣은 결제(누적 없음)는
- *  금액이 비슷한(±10%·1,000원) 빈 구간에 먼저 맞추고(카드 앱 날짜가 승인일과 달라도 되게), 없으면 자기 시각이 든 구간에서 빼요.
- *  남은 차이가 0보다 큰 구간만 돌려줘요(덜 오른 건 할인·취소라 무시). */
+/** 카드 누적금액으로 빠진 결제 찾기. 알림과 알림 사이 구간마다 따로 계산해요 (달이 바뀌는 구간도 이어서).
+ *  구간 차이 = (이번 누적 − 앞 누적) − 이번 결제(취소 알림이면 + 취소액). 직접 넣은 결제(누적 없음)는
+ *  금액이 비슷한(±10%·1,000원) 열흘 안의 빈 구간에 먼저 맞추고(카드 앱 날짜가 승인일과 달라도 되게), 없으면 자기 시각이 든 구간에서 빼요.
+ *  누적금액이 없는 취소는 카드에 언제 반영됐는지 알 수 없어서 경고를 만드는 데 쓰지 않아요 (취소 알림이 다음 날 오는 매출취소 등).
+ *  남은 차이가 0보다 큰 구간만 돌려줘요(덜 오른 건 할인·취소라 무시). 빠진 결제를 직접 추가하면 경고가 사라져요. */
 var GAP_TYPES = { '지출': 1, '확인 필요': 1, '이체': 1, '저축': 1 };   // 카드로 긁은 건 이체·저축으로 바꿔도 카드 사용액
-function cardGaps(ym) {
-  var tx = realTx(), out = [];
+function cardGaps() {
+  var since = checkMonths()[0], start = shiftYM(since, -1), tx = realTx(), out = [];
+  var own = function (t) { return t.type === '취소' ? -t.amt : GAP_TYPES[t.type] ? t.amt : 0; };
   table('계좌카드').filter(function (c) { return c.id && c['종류'] === '카드'; }).forEach(function (c) {
-    var mine = tx.filter(function (t) { return t.ym === ym && (t.payId === c.id || (!t.payId && t.via === c['이름'])); })
+    var mine = tx.filter(function (t) { return t.payId === c.id || (!t.payId && t.via === c['이름']); })
       .sort(function (a, b) { return a.when < b.when ? -1 : a.when > b.when ? 1 : 0; });
-    var anchors = mine.filter(function (t) { return t.cum != null && t.type !== '취소'; });
-    if (anchors.length < 2) return;
+    // 같은 분에 온 알림은 순서가 뒤바뀔 수 있어서 한 묶음으로 봐요
+    var marks = [];
+    mine.forEach(function (t) {
+      if (t.cum == null) return;
+      var m = marks[marks.length - 1];
+      if (m && m.when === t.when) { m.list.push(t); m.own += own(t); } else marks.push({ when: t.when, ym: t.ym, list: [t], own: own(t) });
+    });
+    var first = 0; marks.forEach(function (m, i) { if (m.ym < start) first = i; });
+    marks = marks.slice(first);
+    if (marks.length < 2) return;
+    marks[0].to = marks[0].list[marks[0].list.length - 1];
     var segs = [];
-    for (var i = 1; i < anchors.length; i++) {
-      var p = anchors[i - 1], q = anchors[i];
-      var cancels = mine.filter(function (t) { return t.type === '취소' && t.when > p.when && t.when <= q.when; }).reduce(function (s, t) { return s + t.amt; }, 0);
-      var own = GAP_TYPES[q.type] ? q.amt : 0;
-      segs.push({ from: p, to: q, raw: (q.cum - p.cum) - own + cancels, manual: [] });
+    for (var i = 1; i < marks.length; i++) {
+      var p = marks[i - 1], q = marks[i], left = function (t) { return t.cum - p.to.cum - q.own; };
+      q.to = q.list.reduce(function (a, t) { return Math.abs(left(t)) <= Math.abs(left(a)) ? t : a; });
+      segs.push({ from: p.to, to: q.to, raw: left(q.to), back: 0, manual: [] });
     }
     var inSeg = function (t) { return segs.filter(function (g) { return t.when > g.from.when && t.when <= g.to.when; })[0]; };
-    mine.filter(function (t) { return t.cum == null && t.type !== '취소' && GAP_TYPES[t.type]; }).forEach(function (t) {
-      var home = inSeg(t), tol = Math.max(1000, t.amt * 0.1);
-      var fits = segs.filter(function (g) { return g.raw > 0 && Math.abs(g.raw - t.amt) <= tol; });
-      var g = fits.indexOf(home) >= 0 ? home : fits.sort(function (x, y) { return Math.abs(x.raw - t.amt) - Math.abs(y.raw - t.amt); })[0] || home;
+    mine.forEach(function (t) { var g = t.cum == null && t.type === '취소' && inSeg(t); if (g) g.back += t.amt; });
+    mine.filter(function (t) { return t.cum == null && addDays(t.date, 10) >= marks[0].to.date && GAP_TYPES[t.type]; }).forEach(function (t) {
+      var home = inSeg(t), tol = Math.max(1000, t.amt * 0.1), miss = function (g) { return Math.min(Math.abs(g.raw - t.amt), Math.abs(g.raw + g.back - t.amt)); };
+      var fits = segs.filter(function (g) { return g.raw > 0 && miss(g) <= tol && addDays(t.date, 10) >= g.from.date && addDays(t.date, -10) <= g.to.date; });
+      var g = fits.indexOf(home) >= 0 ? home : fits.sort(function (x, y) { return miss(x) - miss(y); })[0] || home;
       if (g) { g.raw -= t.amt; g.manual.push(t); }
     });
     segs.forEach(function (g) {
-      if (g.raw <= 0) return;
-      out.push({ id: c.id, name: c['이름'], gap: g.raw, from: g.from, to: g.to, manual: g.manual, rec: (g.to.cum - g.from.cum) - g.raw,
-        key: c.id + '|' + ym + '|' + g.to.id + '|' + g.raw });
+      if (g.raw <= 0 || g.to.ym < since) return;
+      out.push({ id: c.id, name: c['이름'], gap: g.raw, back: g.back, from: g.from, to: g.to, manual: g.manual, rec: (g.to.cum - g.from.cum) - g.raw,
+        key: c.id + '|' + g.to.ym + '|' + g.to.id + '|' + g.raw });
     });
   });
   return out;
 }
 function missingSheet(sh) {
-  var g = cardGaps(TODAY.slice(0, 7)).filter(function (x) { return x.key === sh.id; })[0];
+  var g = cardGaps().filter(function (x) { return x.key === sh.id; })[0];
   if (!g) return '<h2 style="margin:0;font-size:19px;font-weight:800">빠진 거래가 없어요</h2><p style="margin:0;font-size:14px;color:var(--sub)">기록한 결제가 카드 누적금액과 맞아요.</p>';
   return '<h2 style="margin:0;font-size:19px;font-weight:800">빠진 결제가 있는 것 같아요</h2>' +
     '<p style="margin:0;font-size:14px;color:var(--sub);line-height:1.55">두 알림 사이에 카드 누적금액이 기록한 결제보다 더 올랐어요. 알림이 오지 않는 자동결제(통신비·구독 등)이거나, 휴대폰이 꺼져 있던 동안 알림이 빠졌을 수 있어요. 카드 앱에서 이 시간대 결제를 찾아보세요.</p>' +
@@ -1929,6 +1959,7 @@ function missingSheet(sh) {
     '<div><span>' + md(g.from.date) + ' ' + g.from.time + ' ' + esc(g.from.name) + '</span><span>누적 ' + won(g.from.cum) + '</span></div>' +
     '<div><span>' + md(g.to.date) + ' ' + g.to.time + ' ' + esc(g.to.name) + '</span><span>누적 ' + won(g.to.cum) + '</span></div>' +
     '<div><span>그 사이 기록한 결제</span><span>' + won(g.rec) + '</span></div>' +
+    (g.back ? '<div><span>그 사이 취소</span><span>' + won(g.back) + ' (카드에 반영된 때를 몰라 빼지 않았어요)</span></div>' : '') +
     '<div style="padding-top:8px;border-top:1px solid var(--line)"><span style="font-weight:700;color:var(--ink)">빠진 금액</span><span style="font-weight:800;color:var(--red)">' + won(g.gap) + '</span></div></div>' +
     '<button class="primary" data-a="addMissing" data-v="' + esc(g.key) + '">빠진 결제 추가</button>' +
     '<button class="secondary" data-a="dismissMissing" data-v="' + esc(g.key) + '">확인했어요, 다시 안 띄우기</button>';
@@ -2014,10 +2045,10 @@ var ACT = {
   openMissing: function (v) { S.sheet = { kind: 'missing', id: v }; renderSheet(); },
   openFixedMonth: function () { S.sheet = { kind: 'fixedMonth' }; renderSheet(); },
   openFixedGap: function (v) { S.sheet = { kind: 'fixedGap', id: v }; renderSheet(); },
-  fixedPick: function (v) {
-    var ym = TODAY.slice(0, 7), sel = {};
-    fixedTx(ym).forEach(function (t) { if (t.fixedOf === v) sel[t.origId || t.id] = true; });
-    S.sheet = { kind: 'fixedPick', id: v, ym: ym, sel: sel, prev: Object.assign({}, sel), all: false, learn: false }; renderSheet();
+  fixedPick: function (v) {   // v: 항목id 또는 항목id|2026-12
+    var id = v.split('|')[0], ym = v.split('|')[1] || TODAY.slice(0, 7), sel = {};
+    allTx().forEach(function (t) { if (t.fixedOf === id && (t.fixedYm || t.ym) === ym && spendOf(t) > 0 && t.date <= TODAY) sel[t.origId || t.id] = true; });
+    S.sheet = { kind: 'fixedPick', id: id, ym: ym, sel: sel, prev: Object.assign({}, sel), all: false, learn: false }; renderSheet();
   },
   fxPickTog: function (v) { var s = S.sheet.sel; if (s[v]) delete s[v]; else s[v] = true; renderSheet(); },
   fxPickMore: function () { S.sheet.all = true; renderSheet(); },
@@ -2030,7 +2061,7 @@ var ACT = {
       var t = txById(id); if (!t) return;
       if (!!sh.sel[id] === !!sh.prev[id] && (!sh.sel[id] || t.fixedOf === f.id)) return;
       var mp = memoParts(t.memo), sys = mp.sys.filter(function (p) { return !/^고정:/.test(p); });
-      if (sh.sel[id]) { sys.push('고정:' + f.id); if (t.name && names.indexOf(t.name) < 0) names.push(t.name); }
+      if (sh.sel[id]) { sys.push('고정:' + f.id + (t.ym === sh.ym || t.inst > 1 ? '' : '@' + sh.ym)); if (t.name && names.indexOf(t.name) < 0) names.push(t.name); }
       var memo = sys.concat(mp.user ? [mp.user] : []).join(' / ');
       if (memo !== String(t.memo || '')) { commit('updateTx', { id: id, set: { '메모': memo } }, ''); n++; }
     });
@@ -2045,7 +2076,7 @@ var ACT = {
   },
   dismissMissing: function (v) { S.dismissed.push(v); LS.set('gb.dismissed', S.dismissed); S.sheet = null; render(); },
   addMissing: function (v) {
-    var g = cardGaps(TODAY.slice(0, 7)).filter(function (x) { return x.key === v; })[0];
+    var g = cardGaps().filter(function (x) { return x.key === v; })[0];
     S.sheet = { kind: 'add', draft: { type: '지출', amt: g ? g.gap : 0, name: '', cat: '', date: g ? g.to.date : TODAY, time: g ? g.to.time : '12:00', payId: g ? g.id : '' } }; renderSheet();
   },
   openAdd: function () { var n = new Date(); S.sheet = { kind: 'add', draft: { type: '지출', amt: 0, name: '', cat: '', date: TODAY, time: p2(n.getHours()) + ':' + p2(n.getMinutes()), payId: '' } }; renderSheet(); },
