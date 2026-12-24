@@ -1073,7 +1073,7 @@ function listRow(a, v, dot, name, sub, subColor, amt, amtColor, indent) {
     '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#B0B8C1" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg></button>';
 }
 function backBar(title, label) {
-  return '<div style="position:sticky;top:0;z-index:8;margin:calc(-1 * (var(--safe-t) + 20px)) -20px 0;padding:calc(var(--safe-t) + 8px) 12px 8px;background:var(--bg)">' +
+  return '<div style="position:sticky;top:0;z-index:8;margin:calc(-1 * (var(--safe-t) + var(--top,20px))) -20px 0;padding:calc(var(--safe-t) + 8px) 12px 8px;background:var(--bg)">' +
     '<button data-a="back" aria-label="뒤로" style="height:44px;border:0;background:transparent;display:flex;align-items:center;gap:2px;padding:0 8px 0 2px;color:var(--ink);font-size:16px;font-weight:700"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 6-6 6 6 6"/></svg>' + esc(label || '뒤로') + '</button></div>' +
     (title ? '<h1 style="margin:0;padding:0 4px;font-size:22px;font-weight:800">' + esc(title) + '</h1>' : '');
 }
