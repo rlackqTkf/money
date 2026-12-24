@@ -295,7 +295,7 @@ function waiting() { return S.conf && !S.demo ? OUT.filter(function (j) { return
 function dropJob(job) { OUT = OUT.filter(function (j) { return j.rid !== job.rid; }); saveOut(); }
 function giveUp(job, why) {
   var p = job.p, t = p.tx || table('거래').filter(function (r) { return r.id === p.id; })[0], row = p.row || p.match || {};
-  S.failed = S.failed.concat([{ what: t ? (t['가맹점'] || '내역') + ' ' + won(num(t['금액'])) : [p.table || '자산 잔액', row['이름'] || row['패턴'] || ''].join(' ').trim(), why: why }]).slice(-20);
+  S.failed = S.failed.concat([{ what: t ? (t['가맹점'] || '내역') + ' ' + won(num(t['금액'])) : [p.table || '자산 잔액', row['이름'] || row['패턴'] || ''].join(' ').trim(), why: String(why).replace(/: ?t\d+$/, '') }]).slice(-20);
   LS.set('gb.failed', S.failed); dropJob(job); doneN++;
 }
 function pump() {
@@ -688,7 +688,7 @@ function fixedGapSheet(sh) {
   if (!g) return '<h2 style="margin:0;font-size:19px;font-weight:800">이 고정 지출은 나갔어요</h2>';
   var f = g.f, mon = monthOf(g.ym), old = g.ym !== TODAY.slice(0, 7);
   return '<h2 style="margin:0;font-size:19px;font-weight:800">' + (old ? mon + ' ' : '') + esc(f['이름']) + (g.paid ? ' 금액이 예정보다 적어요' : ' 아직 안 나갔어요') + '</h2>' +
-    '<p style="margin:0;font-size:14px;color:var(--sub);line-height:1.55">' + (g.paid ? '할인을 받았거나 일부만 결제됐을 수 있어요. 매달 금액이 다른 항목이면 \'고정 지출 고치기\'에서 \'매달 금액이 달라요\'를 켜 두세요.' : '결제일이 지났는데 ' + mon + ' 내역' + (g.due.slice(8) > '21' ? '과 다음 달 초' : '') + '에서 찾지 못했어요. 알림이 빠졌거나, 결제일이 바뀌었거나, 다른 이름으로 기록됐을 수 있어요.') + '</p>' +
+    '<p style="margin:0;font-size:14px;color:var(--sub);line-height:1.55">' + (g.paid ? '할인을 받았거나 일부만 결제됐을 수 있어요. 매달 금액이 다른 항목이면 \'고정 지출 고치기\'에서 \'매달 금액이 달라요\'를 켜 두세요.' : '결제일이 지났는데 ' + mon + (g.due.slice(8) > '21' ? '과 다음 달 초' : '') + ' 내역에서 찾지 못했어요. 알림이 빠졌거나, 결제일이 바뀌었거나, 다른 이름으로 기록됐을 수 있어요.') + '</p>' +
     '<div class="infobox"><div><span>결제일</span><span>매월 ' + num(f['결제일']) + '일</span></div><div><span>예정 금액</span><span>' + (g.want ? won(g.want) : '매달 다름') + '</span></div>' +
     '<div><span>찾은 거래</span><span>' + (g.hits.length ? g.hits.map(function (t) { return esc(t.name) + ' ' + won(spendOf(t)); }).join('<br>') : '없음') + '</span></div>' +
     '<div><span>찾는 방법</span><span>' + (f['가맹점키워드'] ? '이름에 \'' + esc(f['가맹점키워드']) + '\' 포함' + (num(f['결제일']) ? ' · 결제일 앞뒤 7일' : '') : esc(f['카테고리'] || '카테고리 없음') + ' · 금액 ±10%') + '</span></div>' +
