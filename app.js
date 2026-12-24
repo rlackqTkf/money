@@ -253,12 +253,13 @@ function load(silent) {
     if (mark !== doneN) return scheduleSync(300);   // 불러오는 사이에 저장이 끝났으면 받은 내용은 그 저장 전 것이라 다시 불러와요
     S.data = j.data; S.syncedAt = j.time || ''; S.error = ''; S.alerts = j.alerts || []; S.ver = j.ver || '';
     if (!S.demo) { replay(began); saveCache(); }
+    if (!waiting().length) retryN = 0;
     render(true); pump();
   }).catch(function (e) {
     S.loading = false;
     if (S.conf !== conf) return;
     S.error = e.message || String(e); render(true);
-    if (e.kind !== 'auth' && waiting().length) retryLater();
+    if (e.kind !== 'auth') retryLater();
   });
 }
 function saveCache() { LS.set('gb.cache', { data: S.data, time: S.syncedAt, alerts: S.alerts, ver: S.ver }); }
@@ -324,10 +325,12 @@ function pump() {
     if (e.kind !== 'auth') retryLater();
   });
 }
-/** 조금씩 간격을 늘리며 다시 보내요. 화면이 꺼져 있으면 다시 켤 때 이어서 해요 */
-function retryLater() {
-  clearTimeout(retryTimer);
-  retryTimer = setTimeout(function () { if (document.visibilityState !== 'hidden') pump(); }, [3, 8, 20, 60, 180][Math.min(retryN++, 4)] * 1000);
+/** 조금씩 간격을 늘리며 다시 해요. 화면이 꺼져 있으면 다시 켤 때 이어서 해요 */
+function retryLater() { clearTimeout(retryTimer); retryTimer = setTimeout(retry, [3, 8, 20, 60, 180][Math.min(retryN++, 4)] * 1000); }
+/** 못 보낸 저장이 있으면 이어서 보내고, 새로고침만 실패했으면 다시 불러와요 */
+function retry() {
+  if (document.visibilityState === 'hidden' || !S.conf || S.demo) return;
+  if (waiting().length) pump(); else if (S.error && !S.loading) load(true);
 }
 /** 새로 받은 시트 내용 위에 아직 못 보낸 저장을 다시 얹어요. 이미 들어간 건 목록에서 지워요. began: 이 내용을 불러오기 시작한 순서 */
 function replay(began) {
@@ -359,7 +362,7 @@ function scheduleSync(ms) {
 }
 /** 저장하고 창 닫기 */
 function finish(action, payload, msg) { commit(action, payload, msg); S.sheet = null; render(); }
-window.addEventListener('online', function () { retryN = 0; pump(); });
+window.addEventListener('online', function () { retryN = 0; retry(); });
 
 /* =========================== 견본 데이터 =========================== */
 function demoData() {
