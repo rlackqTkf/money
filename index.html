@@ -109,8 +109,8 @@ input,select{font-family:inherit}
 .quick{display:flex;gap:6px}
 .quick button{height:32px;padding:0 10px;border:1px solid var(--line2);border-radius:16px;background:#fff;font-size:13px}
 .toast{position:fixed;left:50%;transform:translateX(-50%);bottom:calc(var(--safe-b) + 150px);background:rgba(25,31,40,.92);color:#fff;font-size:14px;padding:12px 18px;border-radius:14px;z-index:50;max-width:calc(100% - 40px);text-align:center;animation:fade .15s}
-.banner{font-size:12px;color:var(--warn);background:var(--warnbg);border-radius:12px;padding:8px 12px;display:flex;justify-content:space-between;align-items:center;gap:8px}
-.banner button{border:0;background:transparent;color:var(--warn);font-weight:700;font-size:12px;padding:4px}
+.banner{font-size:12px;line-height:1.45;color:var(--warn);background:var(--warnbg);border-radius:12px;padding:4px 12px;min-height:44px;display:flex;justify-content:space-between;align-items:center;gap:8px}
+.banner button{border:0;background:transparent;color:var(--warn);font-weight:700;font-size:12px;padding:10px 4px;white-space:nowrap;flex-shrink:0}
 .empty{margin:0;padding:24px 0;text-align:center;font-size:14px;color:var(--mute)}
 .spin{width:16px;height:16px;border:2px solid var(--line2);border-top-color:var(--blue);border-radius:50%;animation:rot .8s linear infinite;display:inline-block;vertical-align:-3px}
 @keyframes rot{to{transform:rotate(360deg)}}
@@ -134,7 +134,7 @@ input,select{font-family:inherit}
 /* =========================== 저장소 · 상태 =========================== */
 var LS = {
   get: function (k, d) { try { var v = localStorage.getItem(k); return v == null ? d : JSON.parse(v); } catch (e) { return d; } },
-  set: function (k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} },
+  set: function (k, v) { try { localStorage.setItem(k, JSON.stringify(v)); return true; } catch (e) { return false; } },
   del: function (k) { try { localStorage.removeItem(k); } catch (e) {} }
 };
 var NOW = new Date();
@@ -157,7 +157,9 @@ var S = {
   pickerOpen: false,
   pickYear: NOW.getFullYear(),
   sheet: null,
-  dismissed: LS.get('gb.dismissed', [])
+  dismissed: LS.get('gb.dismissed', []),
+  stuck: '',                          // 저장이 밀린 까닭
+  failed: LS.get('gb.failed', [])     // 끝내 저장하지 못한 것 (사용자가 확인할 때까지 보여요)
 };
 
 /* =========================== 작은 도구 =========================== */
@@ -344,50 +346,134 @@ function txRow(t, withDate) {
 }
 
 /* =========================== API =========================== */
+/** 오류의 종류. net: 답을 못 받음(들어갔는지 모름) · busy: 차례가 안 옴(안 들어감) · auth: 비밀키가 다름 · server: 수신기가 거절 */
+function apiErr(kind, msg) { var e = new Error(msg); e.kind = kind; return e; }
 function api(action, payload) {
   if (S.demo) return Promise.resolve(demoApi(action, payload || {}));
   var body = Object.assign({}, payload || {}, { key: S.conf.key, action: action });   // 비밀키가 항상 마지막에 들어가서 덮이지 않게
-  return fetch(S.conf.url, { method: 'POST', body: JSON.stringify(body), redirect: 'follow' })
-    .then(function (r) { if (!r.ok) throw new Error('서버 응답 ' + r.status); return r.json(); })
-    .then(function (j) {
-      if (!j || j.ok === false) throw new Error(j && j.error === 'unauthorized' ? '비밀키가 맞지 않아요' : (j && j.error) || '알 수 없는 오류');
-      return j;
+  var ctl = window.AbortController ? new AbortController() : null, timer = setTimeout(function () { if (ctl) ctl.abort(); }, 60000);
+  return fetch(S.conf.url, { method: 'POST', body: JSON.stringify(body), redirect: 'follow', signal: ctl ? ctl.signal : undefined })
+    .then(function (r) { if (!r.ok) throw apiErr('net', '구글 서버가 응답하지 않아요 (' + r.status + ')'); return r.text(); })
+    .then(function (s) { clearTimeout(timer); return s; }, function (e) {
+      clearTimeout(timer);
+      throw e.kind ? e : apiErr('net', navigator.onLine === false ? '인터넷이 끊겨 있어요' : '구글 서버에 연결하지 못했어요');
+    })
+    .then(function (s) {
+      var j; try { j = JSON.parse(s); } catch (e) { throw apiErr('net', '수신기가 아닌 다른 답이 왔어요'); }
+      if (j && j.ok !== false) return j;
+      var m = (j && j.error) || '알 수 없는 오류';
+      throw m === 'unauthorized' ? apiErr('auth', '비밀키가 맞지 않아요') : apiErr(j && j.busy ? 'busy' : 'server', m);
     });
 }
 function load(silent) {
   if (!S.conf && !S.demo) return;
   S.loading = true; if (!silent) render();
+  var mark = doneN, conf = S.conf, began = ++tick;
   return api('load').then(function (j) {
-    if (pendingN > 0) { S.loading = false; scheduleSync(); return; }   // 아직 보내는 중인 저장이 있으면 덮어쓰지 않음
-    S.data = j.data; S.syncedAt = j.time || ''; S.error = ''; S.loading = false;
-    if (!S.demo) LS.set('gb.cache', { data: j.data, time: S.syncedAt });
-    render(true);
+    S.loading = false;
+    if (S.conf !== conf) return;
+    if (mark !== doneN) return scheduleSync(300);   // 불러오는 사이에 저장이 끝났으면 받은 내용은 그 저장 전 것이라 다시 불러와요
+    S.data = j.data; S.syncedAt = j.time || ''; S.error = '';
+    if (!S.demo) { replay(began); saveCache(); }
+    render(true); pump();
   }).catch(function (e) {
-    S.loading = false; S.error = e.message || String(e); render(true);
+    S.loading = false;
+    if (S.conf !== conf) return;
+    S.error = e.message || String(e); render(true);
+    if (e.kind !== 'auth' && waiting().length) retryLater();
   });
 }
-/* 저장은 화면에 먼저 반영하고, 시트에는 뒤에서 순서대로 보내요 */
-var Q = Promise.resolve(), pendingN = 0, syncTimer = null;
+function saveCache() { LS.set('gb.cache', { data: S.data, time: S.syncedAt }); }
+
+/* ---------- 저장 ----------
+ * 화면에 먼저 반영하고, 시트에는 뒤에서 하나씩 순서대로 보내요.
+ * 보낼 것은 휴대폰에 적어 둬서(gb.queue) 앱을 닫거나 인터넷이 끊겨도 다음에 이어서 보내요. 시트가 받았다고 답해야 목록에서 지워요.
+ * 답을 못 받은 저장은 들어갔는지 알 수 없어서(again), 그 뒤에 시트를 새로 불러와 이미 들어갔는지 보고 나서 다시 보내요. */
+var OUT = LS.get('gb.queue', []), sending = false, tick = 1, doneN = 0, syncTimer = null, retryTimer = null, retryN = 0;
+if (!Array.isArray(OUT)) OUT = [];
+OUT.forEach(function (j) { j.again = 1; });   // 지난번에 보내다 앱이 닫혔을 수 있어요
 var ID_PREFIX = { '자산': 'a_', '부채': 'd_', '고정항목': 'f_', '목표': 'g_', '계좌카드': 'x_' };
+var NO_RETRY = /찾을 수 없어요|꼭 필요해요|알 수 없는 요청|고칠 수 없는 표/;   // 다시 보내도 똑같이 거절될 답
 function commit(action, payload, msg) {
   if (action === 'saveRow' && ID_PREFIX[payload.table] && !payload.row.id && !payload.match) payload.row.id = ID_PREFIX[payload.table] + Date.now().toString(36) + Math.floor(Math.random() * 90 + 10);
   if (action === 'addTx' && payload.tx && !payload.tx.id) { var w = String(payload.tx['거래일시'] || ''); payload.tx.id = 't' + w.replace(/\D/g, '') + Math.floor(Math.random() * 9000 + 1000); }
-  var res = demoApi(action, JSON.parse(JSON.stringify(payload)));
-  if (!S.demo) LS.set('gb.cache', { data: S.data, time: S.syncedAt });
+  var copy = JSON.parse(JSON.stringify(payload));
+  if (!S.demo) { OUT.push({ rid: Date.now().toString(36) + Math.random().toString(36).slice(2, 10), a: action, p: copy, to: S.conf.url, tries: 0 }); saveOut(); }
+  var res = applyHere(action, payload);
+  if (!S.demo) saveCache();
   if (msg) toast(msg + (res && res.applied ? ' · 같은 가맹점 ' + res.applied + '건도 함께 분류했어요' : ''));
-  if (S.demo) return res;
-  pendingN++;
-  Q = Q.then(function () { return api(action, payload); })
-    .then(function () { pendingN--; scheduleSync(); })
-    .catch(function (e) { pendingN--; toast('시트에 저장하지 못했어요: ' + (e.message || e)); scheduleSync(0); });
+  pump();
   return res;
+}
+/** 화면에 먼저 반영. 다른 기기에서 지운 줄이면 화면에는 못 얹어요 (시트에는 보내요) */
+function applyHere(action, payload) { try { return demoApi(action, JSON.parse(JSON.stringify(payload))); } catch (e) { return null; } }
+function saveOut() {
+  if (!OUT.length) return LS.del('gb.queue');
+  if (!LS.set('gb.queue', OUT)) { LS.del('gb.cache'); LS.set('gb.queue', OUT); }   // 자리가 모자라면 다시 받을 수 있는 임시 저장본부터 지워요
+}
+/** 지금 연결한 시트로 보낼 저장들 */
+function waiting() { return S.conf && !S.demo ? OUT.filter(function (j) { return j.to === S.conf.url; }) : []; }
+function dropJob(job) { OUT = OUT.filter(function (j) { return j.rid !== job.rid; }); saveOut(); }
+function giveUp(job, why) {
+  var p = job.p, t = p.tx || table('거래').filter(function (r) { return r.id === p.id; })[0], row = p.row || p.match || {};
+  S.failed = S.failed.concat([{ what: t ? (t['가맹점'] || '내역') + ' ' + won(num(t['금액'])) : [p.table || '자산 잔액', row['이름'] || row['패턴'] || ''].join(' ').trim(), why: why }]).slice(-20);
+  LS.set('gb.failed', S.failed); dropJob(job); doneN++;
+}
+function pump() {
+  if (sending) return;
+  var job = waiting()[0];
+  if (!job) return;
+  if (job.again) { if (!S.loading) load(true); return; }
+  sending = true; clearTimeout(retryTimer);
+  api(job.a, Object.assign({}, job.p, { rid: job.rid })).then(function () {
+    var was = S.stuck;
+    sending = false; dropJob(job); doneN++; retryN = 0; S.stuck = '';
+    if (waiting().length) pump(); else scheduleSync();
+    if (was) render(true);
+  }, function (e) {
+    sending = false; job.tries++;
+    if (e.kind === 'server' && (NO_RETRY.test(e.message) || job.tries >= 6)) {   // 계속 거절되면 뒤에 밀린 것까지 막히지 않게 빼고 알려요
+      giveUp(job, e.message); render(true);
+      if (waiting().length) pump(); else scheduleSync(0);
+      return;
+    }
+    if (e.kind !== 'busy') job.again = ++tick;
+    saveOut(); S.stuck = e.message; render(true);
+    if (e.kind !== 'auth') retryLater();
+  });
+}
+/** 조금씩 간격을 늘리며 다시 보내요. 화면이 꺼져 있으면 다시 켤 때 이어서 해요 */
+function retryLater() {
+  clearTimeout(retryTimer);
+  retryTimer = setTimeout(function () { if (document.visibilityState !== 'hidden') pump(); }, [3, 8, 20, 60, 180][Math.min(retryN++, 4)] * 1000);
+}
+/** 새로 받은 시트 내용 위에 아직 못 보낸 저장을 다시 얹어요. 이미 들어간 건 목록에서 지워요. began: 이 내용을 불러오기 시작한 순서 */
+function replay(began) {
+  var list = waiting(), now = sending ? list[0] : null;   // 지금 보내는 중인 것은 답이 올 때까지 그대로 둬요
+  list.forEach(function (job) {
+    if (landed(job)) { if (job !== now) dropJob(job); return; }
+    applyHere(job.a, job.p);
+    if (job.again && job.again < began) job.again = 0;
+  });
+  if (!waiting().length) S.stuck = '';
+  saveOut();
+}
+function landed(job) {
+  var p = job.p, has = function (t, key) { var ks = Object.keys(key || {}); return ks.length > 0 && table(t).some(function (r) { return ks.every(function (k) { return String(r[k]) === String(key[k]); }); }); };
+  var tx = function (id) { return table('거래').some(function (r) { return r.id === id && !isTrue(r['삭제됨']); }); };
+  if (job.a === 'addTx') return tx(p.tx.id);
+  if (job.a === 'deleteTx') return !p.restore && !tx(p.id);
+  if (job.a === 'deleteRow') return !has(p.table, p.match);
+  if (job.a === 'saveRow' && p.match) { var to = {}; Object.keys(p.match).forEach(function (k) { to[k] = p.row[k]; }); return !has(p.table, p.match) && has(p.table, to); }   // 이름 바꾸기
+  return false;
 }
 function scheduleSync(ms) {
   clearTimeout(syncTimer);
-  syncTimer = setTimeout(function () { if (pendingN > 0) return scheduleSync(700); load(true); }, ms == null ? 1200 : ms);
+  syncTimer = setTimeout(function () { if (sending) return scheduleSync(700); load(true); }, ms == null ? 1200 : ms);
 }
 /** 저장하고 창 닫기 */
 function finish(action, payload, msg) { commit(action, payload, msg); S.sheet = null; render(); }
+window.addEventListener('online', function () { retryN = 0; pump(); });
 
 /* =========================== 견본 데이터 =========================== */
 function demoData() {
@@ -507,7 +593,10 @@ function demoApi(action, d) {
 var app = document.getElementById('app');
 var layer = document.getElementById('layer');
 /** keepSheet: 뒤에서 데이터를 다시 받아 그릴 때, 열려 있는 입력창은 건드리지 않아요 (입력하던 내용이 사라지지 않게) */
+function typing() { var a = document.activeElement; return !!a && app.contains(a) && /^(INPUT|SELECT|TEXTAREA)$/.test(a.tagName); }
 function render(keepSheet) {
+  if (keepSheet && S.data && typing()) { S.late = true; return; }   // 검색이나 잔액을 치는 중이면 다 친 뒤에 그려요 (자판이 닫히지 않게)
+  S.late = false;
   if (!S.conf && !S.demo) { app.innerHTML = setupView(); layer.innerHTML = ''; return; }
   var body = '';
   if (!S.data) body = '<div class="view"><p class="empty">' + (S.error ? esc(S.error) : '<span class="spin"></span> 불러오는 중') + '</p>' + (S.error ? '<button class="secondary" data-a="reload">다시 시도</button><button class="secondary" data-a="openConnect">연결 정보 고치기</button>' : '') + '</div>';
@@ -528,8 +617,11 @@ function navView() {
 }
 function statusBanner() {
   if (S.demo) return '<div class="banner"><span>견본 데이터로 보는 중이에요</span><button data-a="exitDemo">연결하기</button></div>';
-  if (S.error) return '<div class="banner"><span>최신 내용을 못 불러왔어요: ' + esc(S.error) + '</span><button data-a="reload">다시</button></div>';
-  return '';
+  var h = '', n = waiting().length, why = S.stuck || S.error, f = S.failed;
+  if (f.length) h += '<div class="banner"><span>시트에 저장하지 못한 변경이 ' + f.length + '건 있어요: ' + esc(f.slice(0, 3).map(function (x) { return x.what; }).join(', ')) + (f.length > 3 ? ' 외' : '') + ' (' + esc(f[0].why) + '). 다시 넣어 주세요</span><button data-a="failedOk">확인</button></div>';
+  if (n && why) h += '<div class="banner"><span>아직 시트에 못 보낸 변경이 ' + n + '건 있어요. 휴대폰에 적어 뒀다가 이어서 보내요 · ' + esc(why) + '</span>' + (/비밀키/.test(why) ? '<button data-a="openConnect">연결 고치기</button>' : '<button data-a="sendNow">지금 보내기</button>') + '</div>';
+  else if (S.error) h += '<div class="banner"><span>최신 내용을 못 불러왔어요: ' + esc(S.error) + '</span><button data-a="reload">다시</button></div>';
+  return h;
 }
 
 /* ---------- 연결 설정 ---------- */
@@ -1891,11 +1983,17 @@ function connect() {
   var prev = { conf: S.conf, demo: S.demo };
   S.conf = { url: url, key: key }; S.demo = false;
   api('ping').then(function (r) {
-    LS.set('gb.conf', S.conf); S.data = null; S.sheet = null; S.error = '';
+    LS.set('gb.conf', S.conf); S.data = null; S.sheet = null; S.error = ''; S.stuck = '';
+    var left = OUT.filter(function (j) { return j.to !== url; });   // 예전 주소로 못 보낸 저장
+    if (left.length) {
+      if (confirm('예전 연결에서 못 보낸 변경이 ' + left.length + '건 있어요. 지금 연결한 시트로 보낼까요? 취소를 누르면 버려요.')) left.forEach(function (j) { j.to = url; });
+      else OUT = OUT.filter(function (j) { return j.to === url; });
+    }
+    OUT.forEach(function (j) { j.again = 1; }); saveOut();
     toast(r && r.ownerNames === 0 ? '연결됐어요. 수신기에 내 이름(OWNER_NAMES)이 비어 있어요' : '연결됐어요'); load();
   }).catch(function (e) {
     S.conf = prev.conf; S.demo = prev.demo;
-    msg.style.color = 'var(--red)'; msg.textContent = '연결하지 못했어요: ' + (e.message || e);
+    msg.style.color = 'var(--red)'; msg.textContent = '연결하지 못했어요: ' + (e.message || e) + (e.kind === 'net' ? ' · 수신기 주소와 인터넷을 확인해 주세요' : '');
   });
 }
 var ACT = {
@@ -1905,7 +2003,13 @@ var ACT = {
   exitDemo: function () { S.demo = false; S.data = null; if (S.conf) { var c = LS.get('gb.cache', null); if (c) { S.data = c.data; S.syncedAt = c.time; } load(); } else render(); },
   saveConnect: connect,
   openConnect: function () { S.sheet = { kind: 'connect' }; renderSheet(); },
-  disconnect: function () { if (!confirm('이 휴대폰에서 연결 정보를 지울까요? 시트의 데이터는 그대로예요.')) return; LS.del('gb.conf'); LS.del('gb.cache'); S.conf = null; S.data = null; render(); },
+  disconnect: function () {
+    var n = waiting().length;
+    if (!confirm((n ? '아직 시트에 못 보낸 변경 ' + n + '건이 사라져요. ' : '') + '이 휴대폰에서 연결 정보를 지울까요? 시트의 데이터는 그대로예요.')) return;
+    LS.del('gb.conf'); LS.del('gb.cache'); LS.del('gb.failed'); OUT = []; saveOut(); S.conf = null; S.data = null; S.stuck = ''; S.failed = []; render();
+  },
+  sendNow: function () { retryN = 0; toast('시트에 보내는 중이에요'); if (waiting().length && !waiting()[0].again) pump(); else load(true); },
+  failedOk: function () { S.failed = []; LS.del('gb.failed'); render(); },
   goAlert: function () { S.tab = 'ledger'; S.filter = 'alert'; S.sel = 0; window.scrollTo(0, 0); render(); },
   openMissing: function (v) { S.sheet = { kind: 'missing', id: v }; renderSheet(); },
   openFixedMonth: function () { S.sheet = { kind: 'fixedMonth' }; renderSheet(); },
@@ -2371,15 +2475,17 @@ document.addEventListener('focusout', function (e) {
   setTimeout(function () {
     var a = document.activeElement;
     if (a && /^(INPUT|SELECT|TEXTAREA)$/.test(a.tagName)) return;
+    if (S.late) render(true);
     window.scrollTo(window.scrollX, window.scrollY);
     var sh = document.querySelector('.sheet'); if (sh) sh.scrollTop = sh.scrollTop;
   }, 80);
 });
 document.addEventListener('keydown', function (e) { if (e.key === 'Escape' && S.sheet) { S.sheet = null; renderSheet(); } });
 document.addEventListener('visibilitychange', function () {
-  if (document.visibilityState === 'visible' && S.conf && !S.demo && !S.sheet) {
-    NOW = new Date(); TODAY = ymd(NOW); load(true);
-  }
+  if (document.visibilityState !== 'visible' || !S.conf || S.demo) return;
+  retryN = 0;
+  if (S.sheet) return pump();
+  NOW = new Date(); TODAY = ymd(NOW); load(true);
 });
 
 /* =========================== 시작 =========================== */
