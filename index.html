@@ -132,6 +132,8 @@ input,select{font-family:inherit}
 <script>
 'use strict';
 /* =========================== 저장소 · 상태 =========================== */
+var APP_VER = '2026-12-24';    // 앱을 고칠 때마다 올려요
+var RECV_VER = '2026-12-24';   // 지금 가장 새 Code.gs의 VERSION. 설정에서 수신기가 최신인지 알려 줘요
 var LS = {
   get: function (k, d) { try { var v = localStorage.getItem(k); return v == null ? d : JSON.parse(v); } catch (e) { return d; } },
   set: function (k, v) { try { localStorage.setItem(k, JSON.stringify(v)); return true; } catch (e) { return false; } },
@@ -158,6 +160,8 @@ var S = {
   pickYear: NOW.getFullYear(),
   sheet: null,
   dismissed: LS.get('gb.dismissed', []),
+  alerts: [],                         // 수신기가 읽지 못한 알림
+  ver: null,                          // 수신기 버전 (null 아직 모름 · '' 버전 표시가 없던 예전 것)
   stuck: '',                          // 저장이 밀린 까닭
   failed: LS.get('gb.failed', [])     // 끝내 저장하지 못한 것 (사용자가 확인할 때까지 보여요)
 };
@@ -299,6 +303,7 @@ function spendOf(t) {
   return 0;
 }
 function amtText(t) {
+  if (!t.amt && t.type === '확인 필요') return '금액 없음';
   if (t.share != null) return '-' + won(t.share);
   if (t.settledFull) return '-' + won(t.amt);
   if ((t.cutAmt || t.settledAmt) && !t.fullCanceled) return '-' + won(Math.max(0, t.amt - (t.cutAmt || 0) - (t.settledAmt || 0)));
@@ -328,7 +333,7 @@ function tagOf(t) {
   if (t.type === '정산') return [t.settleTo ? md(t.settleTo.date) + ' ' + t.settleTo.name + ' 정산' : '연결한 결제를 못 찾았어요 · 눌러서 다시 고르기', '#EAF6F0', '#0F7B55'];
   if (t.partCanceled) return [t.cutAmt ? '부분 취소 ' + won(t.cutAmt) + ' · 원래 ' + won(t.amt) : '부분 취소됨', '#F1F3F5', '#4E5968'];
   if (t.type === '취소') { var o = t.link ? txById(t.link) : null; return [o ? md(o.date) + ' 결제와 자동 연결' : '원래 결제를 못 찾았어요', '#F1F3F5', '#4E5968']; }
-  if (t.type === '확인 필요') return [/해석 실패/.test(t.reason) ? '알림 형식이 낯설어요 · 눌러서 정리' : '처음 보는 가맹점 · 눌러서 분류', '#FFF4E6', '#8A4B00'];
+  if (t.type === '확인 필요') return [/해석 실패/.test(t.reason) ? '알림 형식이 낯설어요 · 눌러서 정리' : /^해외 결제/.test(t.reason) ? (!t.amt ? '해외 결제 · 눌러서 원화 금액 넣기' : /누적금액으로/.test(t.reason) ? '해외 결제 · 금액은 카드 누적금액으로 계산 · 눌러서 분류' : '해외 결제 · 눌러서 분류') : '처음 보는 가맹점 · 눌러서 분류', '#FFF4E6', '#8A4B00'];
   if (t.type === '저축') { var a = assetById(t.assetId); return [(a ? a['이름'] : '자산') + ' 잔액 +', '#E6F7F0', '#0F7B55']; }
   if (t.inst > 1) { var o2 = t.virtual ? txById(t.origId) : t; return [t.inst + '개월 할부 · ' + (t.instNo || 1) + '/' + t.inst + '회차 · 총 ' + won(o2 ? o2.amt : t.amt), '#EEF2FF', '#3730A3']; }
   return null;
@@ -378,7 +383,7 @@ function load(silent) {
     S.loading = false;
     if (S.conf !== conf) return;
     if (mark !== doneN) return scheduleSync(300);   // 불러오는 사이에 저장이 끝났으면 받은 내용은 그 저장 전 것이라 다시 불러와요
-    S.data = j.data; S.syncedAt = j.time || ''; S.error = '';
+    S.data = j.data; S.syncedAt = j.time || ''; S.error = ''; S.alerts = j.alerts || []; S.ver = j.ver || '';
     if (!S.demo) { replay(began); saveCache(); }
     render(true); pump();
   }).catch(function (e) {
@@ -388,7 +393,8 @@ function load(silent) {
     if (e.kind !== 'auth' && waiting().length) retryLater();
   });
 }
-function saveCache() { LS.set('gb.cache', { data: S.data, time: S.syncedAt }); }
+function saveCache() { LS.set('gb.cache', { data: S.data, time: S.syncedAt, alerts: S.alerts, ver: S.ver }); }
+function readCache() { var c = LS.get('gb.cache', null); if (c) { S.data = c.data; S.syncedAt = c.time; S.alerts = c.alerts || []; S.ver = c.ver == null ? null : c.ver; } }
 
 /* ---------- 저장 ----------
  * 화면에 먼저 반영하고, 시트에는 뒤에서 하나씩 순서대로 보내요.
@@ -398,7 +404,7 @@ var OUT = LS.get('gb.queue', []), sending = false, tick = 1, doneN = 0, syncTime
 if (!Array.isArray(OUT)) OUT = [];
 OUT.forEach(function (j) { j.again = 1; });   // 지난번에 보내다 앱이 닫혔을 수 있어요
 var ID_PREFIX = { '자산': 'a_', '부채': 'd_', '고정항목': 'f_', '목표': 'g_', '계좌카드': 'x_' };
-var NO_RETRY = /찾을 수 없어요|꼭 필요해요|알 수 없는 요청|고칠 수 없는 표/;   // 다시 보내도 똑같이 거절될 답
+var NO_RETRY = /찾을 수 없어요|꼭 필요해요|골라주세요|넣어주세요|알 수 없는 요청|고칠 수 없는|지울 수 없는|탭이 없어요/;   // 다시 보내도 똑같이 거절될 답
 function commit(action, payload, msg) {
   if (action === 'saveRow' && ID_PREFIX[payload.table] && !payload.row.id && !payload.match) payload.row.id = ID_PREFIX[payload.table] + Date.now().toString(36) + Math.floor(Math.random() * 90 + 10);
   if (action === 'addTx' && payload.tx && !payload.tx.id) { var w = String(payload.tx['거래일시'] || ''); payload.tx.id = 't' + w.replace(/\D/g, '') + Math.floor(Math.random() * 9000 + 1000); }
@@ -430,7 +436,10 @@ function pump() {
   if (!job) return;
   if (job.again) { if (!S.loading) load(true); return; }
   sending = true; clearTimeout(retryTimer);
-  api(job.a, Object.assign({}, job.p, { rid: job.rid })).then(function () {
+  api(job.a, Object.assign({}, job.p, { rid: job.rid })).catch(function (e) {
+    if (/^delete/.test(job.a) && !job.p.restore && /찾을 수 없어요/.test(e.message)) return;   // 이미 없는 줄을 지우려던 거면 된 거예요
+    throw e;
+  }).then(function () {
     var was = S.stuck;
     sending = false; dropJob(job); doneN++; retryN = 0; S.stuck = '';
     if (waiting().length) pump(); else scheduleSync();
@@ -469,7 +478,11 @@ function landed(job) {
   if (job.a === 'addTx') return tx(p.tx.id);
   if (job.a === 'deleteTx') return !p.restore && !tx(p.id);
   if (job.a === 'deleteRow') return !has(p.table, p.match);
-  if (job.a === 'saveRow' && p.match) { var to = {}; Object.keys(p.match).forEach(function (k) { to[k] = p.row[k]; }); return !has(p.table, p.match) && has(p.table, to); }   // 이름 바꾸기
+  if (job.a === 'saveRow' && p.match) {
+    var to = {}; Object.keys(p.match).forEach(function (k) { to[k] = p.row[k]; });   // 이름 바꾸기: 옛 이름이 어디에도 안 남아야 다 된 거예요
+    var from = p.table === '카테고리' && p.match['이름'];
+    return !has(p.table, p.match) && has(p.table, to) && !(from && S.ver && ['거래', '분류규칙', '고정항목'].some(function (t) { return has(t, { '카테고리': from }); }));
+  }
   return false;
 }
 function scheduleSync(ms) {
@@ -670,9 +683,11 @@ function homeView() {
     '<div style="display:grid;grid-template-columns:1fr 1fr;border-top:1px solid #F2F4F6">' +
     homeStat('이번 달 수입', won(income), month.filter(function (t) { return t.type === '수입'; }).length + '건', 'income', 'var(--blue2)') +
     homeStat('이번 달 지출', won(spent), month.filter(function (t) { return spendOf(t) > 0; }).length + '건', 'spend', '', true) + '</div></section>';
-  if (unc.length || missing.length || fxGaps.length) {
+  var raws = openAlerts();
+  if (unc.length || missing.length || fxGaps.length || raws.length) {
     h += '<section class="issue"><span style="font-size:13px;font-weight:700;color:var(--warn);padding-bottom:4px">확인이 필요해요</span>';
     if (unc.length) h += issueBtn('goAlert', '', '❓', '분류 안 된 내역 ' + unc.length + '건', '자동으로 기록했지만 카테고리를 못 정했어요');
+    if (raws.length) h += issueBtn('openAlerts', '', '📩', '못 읽은 알림 ' + raws.length + '건', '기록하지 못했어요 · ' + md(raws[0].at) + ' ' + (raws[0].app || '알림') + (raws.length > 1 ? ' 외 ' + (raws.length - 1) + '건' : ''));
     missing.forEach(function (g) {
       h += issueBtn('openMissing', g.key, '🔍', g.name + ' ' + won(g.gap) + ' 빠진 것 같아요', md(g.to.date) + ' ' + g.to.time + ' ' + g.to.name + (g.to.type === '취소' ? ' 취소 전' : ' 결제 전') + (g.from.date !== g.to.date ? ' (' + md(g.from.date) + ' ' + g.from.time + ' 이후)' : ' (' + g.from.time + ' 이후)'));
     });
@@ -1599,7 +1614,9 @@ function settingsView() {
     '<section class="card" style="padding:4px 0">' + menuBtn('acct', '내 계좌', '입출금 알림을 계좌별로 나눠 기록해요', true) + menuBtn('card', '내 카드', '결제 알림을 카드별 실적으로 모아요', true, true) + '</section>' +
     '<section class="card" style="display:flex;flex-direction:column;gap:12px"><h2 class="h2">연결</h2>' +
     (S.demo ? '<span style="font-size:14px;color:var(--sub)">지금은 견본 데이터로 보고 있어요.</span><button class="primary" data-a="exitDemo">내 시트와 연결하기</button>'
-      : '<div class="infobox"><div><span>수신기</span><span style="text-align:right;word-break:break-all">' + esc(host) + '</span></div><div><span>마지막 동기화</span><span>' + esc(S.syncedAt ? dotted(S.syncedAt) + ' ' + S.syncedAt.slice(11, 16) : '-') + '</span></div></div>' +
+      : '<div class="infobox"><div><span>수신기</span><span style="text-align:right;word-break:break-all">' + esc(host) + '</span></div><div><span>마지막 동기화</span><span>' + esc(S.syncedAt ? dotted(S.syncedAt) + ' ' + S.syncedAt.slice(11, 16) : '-') + '</span></div>' +
+        '<div><span>앱 버전</span><span>' + dotted(APP_VER) + '</span></div><div><span>수신기 버전</span><span>' + (S.ver == null ? '-' : S.ver >= RECV_VER ? esc(dotted(S.ver)) + ' · 최신' : '<b style="color:var(--warn)">' + (S.ver ? esc(dotted(S.ver)) + ' · ' : '') + '예전 버전</b>') + '</span></div></div>' +
+        (S.ver != null && S.ver < RECV_VER ? '<p style="margin:0;font-size:13px;color:var(--warn);line-height:1.55">수신기가 예전 버전이에요. 새 Code.gs를 Apps Script에 붙여 넣고 [배포 관리 → 수정 → 새 버전]으로 배포하면 최신으로 바뀌어요. 주소와 비밀키는 그대로예요.</p>' : '') +
         '<button class="secondary" data-a="openConnect">연결 정보 고치기</button><button class="textbtn" data-a="disconnect">이 기기에서 연결 끊기</button>') +
     '</section></div>';
 }
@@ -1791,7 +1808,7 @@ function acctSheet(sh) {
 function renderSheet() {
   var sh = S.sheet;
   if (!sh) { layer.innerHTML = ''; document.body.style.overflow = ''; return; }
-  var F = { tx: txSheet, missing: missingSheet, add: addSheet, connect: connectSheet, addPick: addPickSheet, goal: goalSheet, inst: instSheet, groups: groupsSheet, groupForm: groupFormSheet, assetForm: assetFormSheet, debtForm: debtFormSheet, bal: balSheet, cat: catSheet, kw: kwSheet, fixed: fixedSheet, acct: acctSheet, gift: giftSheet, fixedGap: fixedGapSheet, fixedMonth: fixedMonthSheet, fixedPick: fixedPickSheet };
+  var F = { tx: txSheet, missing: missingSheet, alerts: alertsSheet, add: addSheet, connect: connectSheet, addPick: addPickSheet, goal: goalSheet, inst: instSheet, groups: groupsSheet, groupForm: groupFormSheet, assetForm: assetFormSheet, debtForm: debtFormSheet, bal: balSheet, cat: catSheet, kw: kwSheet, fixed: fixedSheet, acct: acctSheet, gift: giftSheet, fixedGap: fixedGapSheet, fixedMonth: fixedMonthSheet, fixedPick: fixedPickSheet };
   var inner = F[sh.kind] ? F[sh.kind](sh) : '';
   if (!inner) { S.sheet = null; layer.innerHTML = ''; return; }
   var keepScroll = layer.querySelector('.sheet');
@@ -1801,7 +1818,7 @@ function renderSheet() {
   document.body.style.overflow = 'hidden';
   var el = layer.querySelector('.sheet'); if (el && keepScroll) el.scrollTop = top;
 }
-var SYS_MEMO = /^(전액 취소|부분 취소( \(원결제 [\d,]+원\)| \(원결제를 못 찾았어요\))?|취소됨|부분 취소됨|원래 결제를 못 찾았어요|누락 의심: [\d,]+원|해석 규칙 없음: [\s\S]*|예상 금액이에요\.[\s\S]*|부채 잔액이 줄었어요|경조사:[^/]+|정산:t\d+|고정:[\w-]+(@\d{4}-\d\d)?|잔액:a_[\w-]+:[+-])$/;
+var SYS_MEMO = /^(전액 취소|부분 취소( \(원결제 [\d,]+원\)| \(원결제를 못 찾았어요\))?|취소됨|부분 취소됨|원래 결제를 못 찾았어요|누락 의심: [\d,]+원|해석 규칙 없음: [\s\S]*|예상 금액이에요\.[\s\S]*|부채 잔액이 줄었어요|경조사:[^/]+|정산:t\d+|고정:[\w-]+(@\d{4}-\d\d)?|나중에 온 취소\(원문 \d+번\) [\d,]+원을 뺌|잔액:a_[\w-]+:[+-])$/;
 /** 메모를 앱이 쓰는 표시(취소 연결 등)와 내가 쓴 메모로 나눠요 */
 function memoParts(m) {
   var sys = [], user = [];
@@ -1858,7 +1875,7 @@ function txSheet(sh) {
     var accts = table('계좌카드').filter(function (a) { return a.id; });
     var pay = e.txPay != null ? e.txPay : t.payId;
     h += '<label class="field"><span class="lbl">이름</span><input id="txName" value="' + esc(e.txName != null ? e.txName : t.name) + '"></label>' +
-      '<div class="two"><label class="field"><span class="lbl">' + (t.inst > 1 ? '총 금액' : '금액') + '</span><input id="txAmt" inputmode="numeric" value="' + esc(e.txAmt != null ? e.txAmt : fmt(t.amt)) + '"></label><label class="field"><span class="lbl">할부 (개월)</span><input id="txInst" inputmode="numeric" placeholder="일시불" value="' + esc(e.txInst != null ? e.txInst : (t.inst > 1 ? t.inst : '')) + '"></label></div>' +
+      '<div class="two"><label class="field"><span class="lbl">' + (t.inst > 1 ? '총 금액' : '금액') + '</span><input id="txAmt" inputmode="numeric" value="' + esc(e.txAmt != null ? e.txAmt : t.amt ? fmt(t.amt) : '') + '"></label><label class="field"><span class="lbl">할부 (개월)</span><input id="txInst" inputmode="numeric" placeholder="일시불" value="' + esc(e.txInst != null ? e.txInst : (t.inst > 1 ? t.inst : '')) + '"></label></div>' +
       '<div class="two"><label class="field"><span class="lbl">날짜</span><input id="txDate" type="date" value="' + esc(e.txDate || t.date) + '"></label><label class="field"><span class="lbl">시각</span><input id="txTime" type="time" value="' + esc(e.txTime || t.time) + '"></label></div>' +
       '<label class="field"><span class="lbl">결제 수단</span><select id="txPay"><option value="">현금·기타</option>' + accts.map(function (a) { return '<option value="' + esc(a.id) + '"' + (pay === a.id ? ' selected' : '') + '>' + esc(a['이름']) + '</option>'; }).join('') + '</select></label>';
   } else h += '<div style="font-size:28px;font-weight:800">' + (t.share != null ? '-' + won(t.amt) : amtText(t)) + '</div>' +
@@ -1964,11 +1981,41 @@ function missingSheet(sh) {
     '<button class="primary" data-a="addMissing" data-v="' + esc(g.key) + '">빠진 결제 추가</button>' +
     '<button class="secondary" data-a="dismissMissing" data-v="' + esc(g.key) + '">확인했어요, 다시 안 띄우기</button>';
 }
+/** 수신기가 받았지만 가계부에 적지 못한 알림 중 아직 확인하지 않은 것 */
+function openAlerts() { return S.alerts.filter(function (a) { return S.dismissed.indexOf('raw|' + a.id) < 0; }); }
+/** 왜 못 적었는지 쉬운 말로, 그리고 무엇을 하면 되는지. act: add 직접 입력 · go 내역 보기 (수신기가 아직 다시 해 보는 중이면 두 번 적힐 수 있어서 직접 입력을 권하지 않아요) */
+function alertWhy(a) {
+  var w = String(a.why || '');
+  if (/거래는 적었는데/.test(w)) return { text: '내역에는 적었는데 자산 잔액을 맞추다 멈췄어요. 자산 탭에서 잔액이 맞는지 봐 주세요.' };
+  if (/^대기/.test(w) && dayGap(a.at.slice(0, 10), TODAY) <= 3) return { text: '받아 두고 아직 정리하지 못했어요. 앱을 열 때마다 다시 해 봐요.' };
+  if (/^못 읽음/.test(w)) {
+    w = w.replace(/^못 읽음:? */, '');
+    if (/취소/.test(w)) return { text: w + '예요. 취소된 결제가 내역에 있으면 그 결제를 눌러 지워 주세요.', act: 'go' };
+    if (/자동납부/.test(w)) return { text: w + '예요. 나간 돈은 없으니 카드나 통장을 확인해 주세요.' };
+    return { text: w, act: 'add' };
+  }
+  return { text: '여러 번 해 봤지만 적지 못했어요. 쓴 돈이면 직접 넣어 주세요.', act: 'add' };
+}
+function alertBox(a) { return '<div style="font-size:13px;color:var(--ink2);white-space:pre-wrap;word-break:break-word;background:var(--bg);border-radius:10px;padding:10px 12px;line-height:1.5">' + esc(a.text || '(내용 없음)') + '</div>'; }
+function alertsSheet() {
+  var list = openAlerts();
+  if (!list.length) return '<h2 style="margin:0;font-size:19px;font-weight:800">못 읽은 알림이 없어요</h2>';
+  return '<h2 style="margin:0;font-size:19px;font-weight:800">못 읽은 알림 ' + list.length + '건</h2>' +
+    '<p style="margin:0;font-size:14px;color:var(--sub);line-height:1.55">받기는 했지만 내역에 적지 못한 알림이에요. 기록할 돈이면 직접 입력하고, 아니면 확인했어요를 눌러 주세요.</p>' +
+    list.slice(0, 20).map(function (a) {
+      var w = alertWhy(a);
+      return '<div style="border:1px solid var(--line2);border-radius:14px;padding:14px;display:flex;flex-direction:column;gap:10px">' +
+        '<div class="row" style="justify-content:space-between;gap:8px"><b style="font-size:14px">' + esc(a.app || '알림') + '</b><span style="font-size:12px;color:var(--mute);white-space:nowrap">' + md(a.at) + ' ' + esc(a.at.slice(11, 16)) + '</span></div>' + alertBox(a) +
+        '<span style="font-size:12px;color:var(--warn);line-height:1.5">' + esc(w.text) + '</span>' +
+        '<div style="display:grid;grid-template-columns:' + (w.act ? '1fr 1fr' : '1fr') + ';gap:8px">' + (w.act ? '<button class="primary" style="height:44px;font-size:14px" data-a="' + (w.act === 'go' ? 'alertGo' : 'alertAdd') + '" data-v="' + esc(a.id) + '">' + (w.act === 'go' ? '내역 보기' : '직접 입력') + '</button>' : '') +
+        '<button class="secondary" style="height:44px;font-size:14px" data-a="alertOk" data-v="' + esc(a.id) + '">확인했어요</button></div></div>';
+    }).join('') + (list.length > 20 ? '<p class="empty">' + (list.length - 20) + '건 더 있어요. 위에서부터 확인하면 이어서 보여요</p>' : '');
+}
 function addSheet(sh) {
-  var d = sh.draft;
+  var d = sh.draft, from = S.alerts.filter(function (a) { return a.id === sh.alertId; })[0];
   var accts = table('계좌카드').filter(function (a) { return a.id; });
   var cats = categories(d.type === '수입' ? '수입' : '지출');
-  return '<h2 style="margin:0;font-size:19px;font-weight:800">직접 입력</h2>' +
+  return '<h2 style="margin:0;font-size:19px;font-weight:800">직접 입력</h2>' + (from ? alertBox(from) : '') +
     '<div class="kinds" role="radiogroup" aria-label="종류" style="grid-template-columns:1fr 1fr">' +
     [['지출', '지출'], ['수입', '수입']].map(function (k) { return '<button role="radio" class="' + (d.type === k[0] ? 'on' : '') + '" aria-checked="' + (d.type === k[0]) + '" data-a="aType" data-v="' + k[0] + '">' + k[1] + '</button>'; }).join('') + '</div>' +
     '<label class="field"><span class="lbl">금액</span><input id="aAmt" inputmode="numeric" placeholder="0원" value="' + esc(d.amt ? fmt(d.amt) : '') + '"></label>' +
@@ -2027,11 +2074,13 @@ function connect() {
     msg.style.color = 'var(--red)'; msg.textContent = '연결하지 못했어요: ' + (e.message || e) + (e.kind === 'net' ? ' · 수신기 주소와 인터넷을 확인해 주세요' : '');
   });
 }
+/** 확인한 안내는 다시 띄우지 않아요 (이 휴대폰에만 기억) */
+function dismiss(key) { S.dismissed = S.dismissed.filter(function (k) { return k !== key; }).concat([key]).slice(-500); LS.set('gb.dismissed', S.dismissed); }
 var ACT = {
   tab: function (v) { S.tab = v; S.sheet = null; S.page = null; S.setPage = null; S.pickerOpen = false; window.scrollTo(0, 0); render(); },
   reload: function () { NOW = new Date(); TODAY = ymd(NOW); load(); },
-  demo: function () { S.demo = true; S.data = demoData(); render(); },
-  exitDemo: function () { S.demo = false; S.data = null; if (S.conf) { var c = LS.get('gb.cache', null); if (c) { S.data = c.data; S.syncedAt = c.time; } load(); } else render(); },
+  demo: function () { S.demo = true; S.data = demoData(); S.alerts = []; render(); },
+  exitDemo: function () { S.demo = false; S.data = null; if (S.conf) { readCache(); load(); } else render(); },
   saveConnect: connect,
   openConnect: function () { S.sheet = { kind: 'connect' }; renderSheet(); },
   disconnect: function () {
@@ -2074,7 +2123,15 @@ var ACT = {
     S.sheet = null; render();
     toast(n || sh.learn ? '저장했어요' + (sh.learn ? ' · 다음 달부터 이 이름으로 찾아요' : '') : '바뀐 게 없어요');
   },
-  dismissMissing: function (v) { S.dismissed.push(v); LS.set('gb.dismissed', S.dismissed); S.sheet = null; render(); },
+  dismissMissing: function (v) { dismiss(v); S.sheet = null; render(); },
+  openAlerts: function () { S.sheet = { kind: 'alerts' }; renderSheet(); },
+  alertOk: function (v) { dismiss('raw|' + v); if (!openAlerts().length) S.sheet = null; render(); },
+  alertGo: function (v) { var a = S.alerts.filter(function (x) { return x.id === v; })[0]; S.sheet = null; ACT.goLedger('spend'); if (a) { S.ym = a.at.slice(0, 7); render(); } },
+  alertAdd: function (v) {
+    var a = S.alerts.filter(function (x) { return x.id === v; })[0]; if (!a) return;
+    var won1 = /(\d[\d,]*)\s*원/.exec(a.text.replace(/(잔액|누적|한도|가능)[^\d\n]{0,8}[\d,]+\s*원/g, '')), pays = table('계좌카드').filter(function (c) { return c.id && c['알림앱'] === a.app; });
+    S.sheet = { kind: 'add', alertId: v, draft: { type: '지출', amt: won1 ? num(won1[1]) : 0, name: '', cat: '', date: a.at.slice(0, 10), time: a.at.slice(11, 16), payId: pays.length === 1 ? pays[0].id : '' } }; renderSheet();
+  },
   addMissing: function (v) {
     var g = cardGaps().filter(function (x) { return x.key === v; })[0];
     S.sheet = { kind: 'add', draft: { type: '지출', amt: g ? g.gap : 0, name: '', cat: '', date: g ? g.to.date : TODAY, time: g ? g.to.time : '12:00', payId: g ? g.id : '' } }; renderSheet();
@@ -2085,7 +2142,7 @@ var ACT = {
     v = String(v).split('#')[0];
     var t = txById(v); if (!t) return;
     var kind = kindOf(t);
-    S.sheet = { kind: 'tx', id: v, draft: { kind: kind, cat: kind === 'spend' || kind === 'income' ? t.cat : '', assetId: t.assetId, settleId: t.settleOf || '', learn: false } };
+    S.sheet = { kind: 'tx', id: v, draft: { kind: kind, cat: kind === 'spend' || kind === 'income' ? t.cat : '', assetId: t.assetId, settleId: t.settleOf || '', learn: false }, edit: t.type === '확인 필요' && !t.amt };   // 금액을 모르는 해외 결제는 금액 칸부터
     renderSheet();
   },
   dKind: function (v) { keepMemo(); var d = S.sheet.draft; if (d.kind !== v) { d.kind = v; d.cat = ''; } renderSheet(); },
@@ -2102,6 +2159,10 @@ var ACT = {
     if (d.kind === 'spend' || d.kind === 'income') set['카테고리'] = d.cat;
     if (d.kind === 'settle') set['카테고리'] = '정산';
     if (d.kind === 'asset') set['자산ID'] = d.assetId;
+    if (d.kind === 'asset' && !(t.type === '저축' && t.assetId === d.assetId)) {
+      var twin = realTx().filter(function (x) { return x.id !== t.id && x.type === '저축' && x.assetId === d.assetId && x.amt === t.amt && Math.abs(new Date(x.when.replace(' ', 'T')) - new Date(t.when.replace(' ', 'T'))) <= 36e5; })[0];
+      if (twin && !confirm(md(twin.date) + ' ' + twin.time + '에 같은 금액 ' + won(t.amt) + '이 이미 이 자산에 더해져 있어요. 한 번 더 더할까요?')) return;
+    }
     var learn = d.learn && d.kind !== 'transfer' && d.kind !== 'settle' && !!t.name;
     var memoEl = document.getElementById('txMemo');
     var mp = memoParts(t.memo), um = memoEl ? memoEl.value.trim() : mp.user;
@@ -2137,6 +2198,7 @@ var ACT = {
     var sh = S.sheet, d = sh.draft;
     if (!d.amt) return toast('금액을 넣어 주세요');
     if (!d.cat) return toast('카테고리를 골라 주세요');
+    if (sh.alertId) dismiss('raw|' + sh.alertId);
     finish('addTx', { tx: { '거래일시': d.date + ' ' + (d.time || '00:00'), '유형': d.type, '금액': d.amt, '가맹점': d.name || d.cat, '카테고리': d.cat, '결제수단ID': d.payId } }, '추가했어요');
   },
   month: function (v) { S.ym = shiftYM(S.ym, +v); S.sel = 0; render(); },
@@ -2522,9 +2584,7 @@ document.addEventListener('visibilitychange', function () {
 /* =========================== 시작 =========================== */
 (function start() {
   if (S.conf) {
-    var c = LS.get('gb.cache', null);
-    if (c) { S.data = c.data; S.syncedAt = c.time; }
-    render(); load(true);
+    readCache(); render(); load(true);
   } else render();
 })();
 </script>
