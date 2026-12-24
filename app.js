@@ -987,7 +987,8 @@ function assetSub(a) {
   var last = String(a['마지막갱신'] || '');
   var day = last ? md(normWhen(last).slice(0, 10)) : '';
   if (isAutoAsset(a)) {
-    var how = a['갱신방식'] === '자동-계산' ? '알림 입출금으로 계산' : table('계좌카드').some(function (c) { return c['연결자산ID'] === a.id; }) ? '입출금 알림 잔액' : '내역에서 연결';
+    var src = assetLogs(a.id).map(function (l) { return l.src; }).pop();   // 마지막에 잔액이 바뀐 방법 (통장을 연결한 적금도 알림에 잔액이 없으면 내역으로 늘어요)
+    var how = a['갱신방식'] === '자동-계산' ? '알림 입출금으로 계산' : src !== '내역' && table('계좌카드').some(function (c) { return c['연결자산ID'] === a.id; }) ? '입출금 알림 잔액' : '내역에서 연결';
     return ['자동 · ' + how + (day ? ' · ' + day : ''), '#0F7B55'];
   }
   if (a['현재잔액'] === '' || a['현재잔액'] == null) return ['수기 · 잔액을 넣어 주세요', '#C2410C'];
